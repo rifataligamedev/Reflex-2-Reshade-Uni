@@ -8582,6 +8582,14 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	reshade::register_event<reshade::addon_event::init_resource>(ngx_capture::OnInitResource);
 	reshade::register_event<reshade::addon_event::destroy_resource>(ngx_capture::OnDestroyResource);
 	reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(ngx_capture::OnBindRenderTargets);
+	// Draw-level attribution is opt-in because it observes every draw call.
+	if (GetFileAttributesW(beside(L"framewarp-capture-discovery.on").c_str()) != INVALID_FILE_ATTRIBUTES)
+	{
+		reshade::register_event<reshade::addon_event::draw>(ngx_capture::OnDraw);
+		reshade::register_event<reshade::addon_event::draw_indexed>(ngx_capture::OnDrawIndexed);
+		reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(ngx_capture::OnDrawIndirect);
+		say("Frame Warp: opt-in capture discovery is tracking draws to bound colour/depth targets");
+	}
 	reshade::register_event<reshade::addon_event::reset_command_list>(ngx_capture::OnResetCommandList);
 	reshade::register_event<reshade::addon_event::destroy_device>(ngx_capture::OnDestroyDevice);
 	{
