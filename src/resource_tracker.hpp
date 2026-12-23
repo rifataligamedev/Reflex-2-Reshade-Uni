@@ -37,7 +37,9 @@ namespace ngx_capture
 	struct CommandTargets
 	{
 		std::vector<uint64_t> render_targets;
+		std::vector<uint64_t> render_target_views;
 		uint64_t depth_stencil = 0;
+		uint64_t depth_stencil_view = 0;
 	};
 
 	class ResourceTracker
