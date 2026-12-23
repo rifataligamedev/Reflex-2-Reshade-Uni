@@ -61,6 +61,8 @@ namespace ngx_capture
 		void Register(reshade::api::device *device, reshade::api::resource resource,
 		              const reshade::api::resource_desc &desc);
 		void Unregister(reshade::api::device *device, reshade::api::resource resource);
+		void RegisterView(reshade::api::device *device, reshade::api::resource resource, reshade::api::resource_view view);
+		void UnregisterView(reshade::api::device *device, reshade::api::resource_view view);
 		void BindTargets(reshade::api::command_list *cmd, uint32_t count,
 		                 const reshade::api::resource_view *rtvs, reshade::api::resource_view dsv);
 		void RecordDraw(reshade::api::command_list *cmd);
@@ -74,6 +76,7 @@ namespace ngx_capture
 
 		std::mutex mutex_;
 		std::unordered_map<ResourceKey, ResourceInfo, ResourceKeyHash> resources_;
+		std::unordered_map<ResourceKey, uint64_t, ResourceKeyHash> views_;
 		std::unordered_map<uint64_t, CommandTargets> command_targets_;
 		std::unordered_map<uint64_t, reshade::api::device *> command_owners_;
 	};
@@ -84,6 +87,8 @@ namespace ngx_capture
 	                    const reshade::api::subresource_data *initial_data,
 	                    reshade::api::resource_usage initial_state, reshade::api::resource resource);
 	void OnDestroyResource(reshade::api::device *device, reshade::api::resource resource);
+	void OnInitResourceView(reshade::api::device *device, reshade::api::resource resource, reshade::api::resource_usage usage_type, const reshade::api::resource_view_desc &desc, reshade::api::resource_view view);
+	void OnDestroyResourceView(reshade::api::device *device, reshade::api::resource_view view);
 	void OnBindRenderTargets(reshade::api::command_list *cmd, uint32_t count,
 	                         const reshade::api::resource_view *rtvs, reshade::api::resource_view dsv);
 	bool OnDraw(reshade::api::command_list *cmd, uint32_t vertices, uint32_t instances, uint32_t first_vertex, uint32_t first_instance);
