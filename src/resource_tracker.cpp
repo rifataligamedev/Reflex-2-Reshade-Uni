@@ -66,6 +66,15 @@ namespace ngx_capture
 				it = views_.erase(it);
 			else
 				++it;
+		for (auto &entry : command_targets_)
+		{
+			if (command_owners_[entry.first] != device)
+				continue;
+			CommandTargets &targets = entry.second;
+			for (uint64_t &target : targets.render_targets)
+				if (target == resource.handle) target = 0;
+			if (targets.depth_stencil == resource.handle) targets.depth_stencil = 0;
+		}
 	}
 
 	void ResourceTracker::RegisterView(reshade::api::device *device, reshade::api::resource resource, reshade::api::resource_view view)
