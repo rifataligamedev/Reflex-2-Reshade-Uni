@@ -102,4 +102,4 @@ For bug reports, include the game version, GPU, driver, base FPS, multiplier, ti
 
 **Single-player Cyberpunk 2077 only.** FrameWarp hooks game functions and modifies HUD shaders in memory. Never load it into an anti-cheat or online game, including THE FINALS.
 
-[MIT licence](LICENSE) for this project's code. The NVIDIA runtime is obtained separately. This project is independent of NVIDIA, Embark Studios, CD PROJEKT RED and ReShade.
+The combined add-on source is licensed under [AGPL-3.0-or-later](LICENSE). Original MIT notices are preserved in [LICENSE-MIT](LICENSE-MIT), and third-party attributions are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The NVIDIA runtime is obtained separately. This project is independent of NVIDIA, Embark Studios, CD PROJEKT RED and ReShade.
