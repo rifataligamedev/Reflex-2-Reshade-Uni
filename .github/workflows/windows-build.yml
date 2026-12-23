@@ -1,0 +1,25 @@
+name: Windows add-on build
+
+on:
+  push:
+    branches:
+      - feature/generic-ngx-resource-capture
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+      - name: Ensure Git LFS is ready
+        shell: pwsh
+        run: git lfs install
+      - name: Build FrameWarp add-on
+        shell: cmd
+        run: call build.bat
