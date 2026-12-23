@@ -30,7 +30,7 @@ if /i "%~1"=="--ngx-compat" (
     exit /b 0
 )
 set "NGX=deps\Streamline\external\ngx-sdk"
-cl /nologo /std:c++20 /O2 /EHsc /MD /LD /W3 /permissive- /D_CRT_SECURE_NO_WARNINGS /I deps\reshade\include /I "%NGX%\include" /I deps\imgui src\framewarp.cpp src\latewarp.cpp /Fo:build\ /Fe:build\FrameWarp.addon64 /link /NOLOGO /IMPLIB:build\framewarp.lib "%NGX%\lib\Windows_x86_64\nvsdk_ngx_d.lib" d3d12.lib d3dcompiler.lib dxgi.lib dxguid.lib user32.lib advapi32.lib version.lib || exit /b 1
+cl /nologo /std:c++20 /O2 /EHsc /MD /LD /W3 /permissive- /D_CRT_SECURE_NO_WARNINGS /I deps\reshade\include /I "%NGX%\include" /I deps\imgui src\framewarp.cpp src\latewarp.cpp src\resource_tracker.cpp /Fo:build\ /Fe:build\FrameWarp.addon64 /link /NOLOGO /IMPLIB:build\framewarp.lib "%NGX%\lib\Windows_x86_64\nvsdk_ngx_d.lib" d3d12.lib d3dcompiler.lib dxgi.lib dxguid.lib user32.lib advapi32.lib version.lib || exit /b 1
 echo.
 echo Built %~dp0build\FrameWarp.addon64
 echo Copy it, and nvngx_latewarp.dll, next to ReShade's dxgi.dll in the game's folder.
