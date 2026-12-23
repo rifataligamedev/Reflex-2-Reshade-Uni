@@ -95,7 +95,6 @@ namespace ngx_capture
 		const auto found = views_.find(key);
 		if (found == views_.end())
 			return;
-		const uint64_t resource_handle = found->second;
 		views_.erase(found);
 		for (auto &entry : command_targets_)
 		{
