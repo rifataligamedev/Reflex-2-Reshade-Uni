@@ -5,6 +5,8 @@
 
 #include "resource_tracker.hpp"
 #include <algorithm>
+#include <cstdio>
+#include <utility>
 
 namespace ngx_capture
 {
