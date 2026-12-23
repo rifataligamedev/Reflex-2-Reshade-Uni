@@ -52,8 +52,7 @@ namespace ngx_capture
 		}
 
 		std::lock_guard<std::mutex> lock(mutex_);
-		resources_[resource.handle] = info;
-		owners_[resource.handle] = device;
+		resources_[ResourceKey{ device, resource.handle }] = info;
 	}
 
 	void ResourceTracker::Unregister(reshade::api::device *device, reshade::api::resource resource)
@@ -61,12 +60,7 @@ namespace ngx_capture
 		if (resource.handle == 0)
 			return;
 		std::lock_guard<std::mutex> lock(mutex_);
-		const auto owner = owners_.find(resource.handle);
-		if (owner != owners_.end() && owner->second == device)
-		{
-			owners_.erase(owner);
-			resources_.erase(resource.handle);
-		}
+		resources_.erase(ResourceKey{ device, resource.handle });
 	}
 
 	void ResourceTracker::LogFirstUse(ResourceInfo &info, bool depth_stencil)
@@ -94,7 +88,7 @@ namespace ngx_capture
 		if (resource.handle == 0)
 			return 0;
 
-		auto it = resources_.find(resource.handle);
+		auto it = resources_.find(ResourceKey{ device, resource.handle });
 		if (it == resources_.end())
 		{
 			// Some resources may predate add-on registration. Recover their descriptor on demand.
@@ -116,8 +110,7 @@ namespace ngx_capture
 			}
 			else
 				info.buffer_size = desc.buffer.size;
-			it = resources_.emplace(resource.handle, info).first;
-			owners_[resource.handle] = device;
+			it = resources_.emplace(ResourceKey{ device, resource.handle }, info).first;
 		}
 
 		if (depth_stencil)
@@ -150,7 +143,9 @@ namespace ngx_capture
 		for (uint32_t i = 0; i < count; ++i)
 			targets.render_targets.push_back(rtvs != nullptr ? ResolveView(device, rtvs[i], false) : 0);
 		targets.depth_stencil = ResolveView(device, dsv, true);
-		command_targets_[reinterpret_cast<uint64_t>(cmd)] = std::move(targets);
+		const uint64_t command_key = reinterpret_cast<uint64_t>(cmd);
+		command_targets_[command_key] = std::move(targets);
+		command_owners_[command_key] = device;
 	}
 
 	void ResourceTracker::ResetCommandList(reshade::api::command_list *cmd)
@@ -158,23 +153,31 @@ namespace ngx_capture
 		if (cmd == nullptr)
 			return;
 		std::lock_guard<std::mutex> lock(mutex_);
-		command_targets_.erase(reinterpret_cast<uint64_t>(cmd));
+		const uint64_t command_key = reinterpret_cast<uint64_t>(cmd);
+		command_targets_.erase(command_key);
+		command_owners_.erase(command_key);
 	}
 
 	void ResourceTracker::DestroyDevice(reshade::api::device *device)
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		for (auto it = owners_.begin(); it != owners_.end();)
+		for (auto it = resources_.begin(); it != resources_.end();)
+		{
+			if (it->first.device == device)
+				it = resources_.erase(it);
+			else
+				++it;
+		}
+		for (auto it = command_owners_.begin(); it != command_owners_.end();)
 		{
 			if (it->second == device)
 			{
-				resources_.erase(it->first);
-				it = owners_.erase(it);
+				command_targets_.erase(it->first);
+				it = command_owners_.erase(it);
 			}
 			else
 				++it;
 		}
-		command_targets_.clear();
 	}
 
 	void OnInitResource(reshade::api::device *device, const reshade::api::resource_desc &desc,
