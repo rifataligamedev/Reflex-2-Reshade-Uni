@@ -148,6 +148,51 @@ namespace ngx_capture
 		command_owners_[command_key] = device;
 	}
 
+	void ResourceTracker::RecordDraw(reshade::api::command_list *cmd)
+	{
+		if (cmd == nullptr)
+			return;
+		reshade::api::device *device = cmd->get_device();
+		if (device == nullptr)
+			return;
+
+		std::lock_guard<std::mutex> lock(mutex_);
+		const auto targets = command_targets_.find(reinterpret_cast<uint64_t>(cmd));
+		if (targets == command_targets_.end())
+			return;
+
+		auto record = [&](uint64_t handle)
+		{
+			if (handle == 0)
+				return;
+			auto resource = resources_.find(ResourceKey{ device, handle });
+			if (resource == resources_.end())
+				return;
+			ResourceInfo &info = resource->second;
+			++info.draw_calls;
+			if (info.seen_in_draw)
+				return;
+			info.seen_in_draw = true;
+			char message[256] = {};
+			snprintf(message, sizeof(message),
+				"Frame Warp: capture tracker saw a draw using %s 0x%llX (%ux%u, format %u, samples %u)",
+				info.is_depth_stencil ? "depth target" : "colour target",
+				static_cast<unsigned long long>(info.handle), info.width, info.height, info.format, info.samples);
+			reshade::log::message(reshade::log::level::info, message);
+		};
+
+		for (size_t i = 0; i < targets->second.render_targets.size(); ++i)
+		{
+			const uint64_t handle = targets->second.render_targets[i];
+			bool duplicate = false;
+			for (size_t j = 0; j < i; ++j)
+				if (targets->second.render_targets[j] == handle) { duplicate = true; break; }
+			if (!duplicate)
+				record(handle);
+		}
+		record(targets->second.depth_stencil);
+	}
+
 	void ResourceTracker::ResetCommandList(reshade::api::command_list *cmd)
 	{
 		if (cmd == nullptr)
@@ -196,6 +241,24 @@ namespace ngx_capture
 	                         const reshade::api::resource_view *rtvs, reshade::api::resource_view dsv)
 	{
 		GetResourceTracker().BindTargets(cmd, count, rtvs, dsv);
+	}
+
+	bool OnDraw(reshade::api::command_list *cmd, uint32_t, uint32_t, uint32_t, uint32_t)
+	{
+		GetResourceTracker().RecordDraw(cmd);
+		return false;
+	}
+
+	bool OnDrawIndexed(reshade::api::command_list *cmd, uint32_t, uint32_t, uint32_t, int32_t, uint32_t)
+	{
+		GetResourceTracker().RecordDraw(cmd);
+		return false;
+	}
+
+	bool OnDrawIndirect(reshade::api::command_list *cmd, reshade::api::indirect_command, reshade::api::resource, uint64_t, uint32_t, uint32_t)
+	{
+		GetResourceTracker().RecordDraw(cmd);
+		return false;
 	}
 
 	void OnResetCommandList(reshade::api::command_list *cmd)
