@@ -97,6 +97,7 @@
 #include <vector>
 
 #include "latewarp.h"
+#include "resource_tracker.hpp"
 #include "base_cap.h"
 #include "pc_latency.h"
 #include "spaced_2x.h"
@@ -8575,6 +8576,14 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
 	reshade::register_event<reshade::addon_event::present>(on_present);
 	reshade::register_event<reshade::addon_event::init_command_list>(on_init_command_list);
+	// Lightweight generic resource discovery for D3D11 and D3D12. These callbacks
+	// retain metadata and resolve bound RTV/DSV resources; they do not copy textures
+	// or read back GPU memory.
+	reshade::register_event<reshade::addon_event::init_resource>(ngx_capture::OnInitResource);
+	reshade::register_event<reshade::addon_event::destroy_resource>(ngx_capture::OnDestroyResource);
+	reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(ngx_capture::OnBindRenderTargets);
+	reshade::register_event<reshade::addon_event::reset_command_list>(ngx_capture::OnResetCommandList);
+	reshade::register_event<reshade::addon_event::destroy_device>(ngx_capture::OnDestroyDevice);
 	{
 		wchar_t value[8] = L"";
 		g_harness = GetEnvironmentVariableW(L"FRAMEWARP_HARNESS", value, 8) == 1 && value[0] == L'1';
