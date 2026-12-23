@@ -61,6 +61,39 @@ namespace ngx_capture
 			return;
 		std::lock_guard<std::mutex> lock(mutex_);
 		resources_.erase(ResourceKey{ device, resource.handle });
+		for (auto it = views_.begin(); it != views_.end();)
+			if (it->first.device == device && it->second == resource.handle)
+				it = views_.erase(it);
+			else
+				++it;
+	}
+
+	void ResourceTracker::RegisterView(reshade::api::device *device, reshade::api::resource resource, reshade::api::resource_view view)
+	{
+		if (device == nullptr || resource.handle == 0 || view.handle == 0)
+			return;
+		std::lock_guard<std::mutex> lock(mutex_);
+		views_[ResourceKey{ device, view.handle }] = resource.handle;
+	}
+
+	void ResourceTracker::UnregisterView(reshade::api::device *device, reshade::api::resource_view view)
+	{
+		if (device == nullptr || view.handle == 0)
+			return;
+		std::lock_guard<std::mutex> lock(mutex_);
+		const ResourceKey key{ device, view.handle };
+		const auto found = views_.find(key);
+		if (found == views_.end())
+			return;
+		const uint64_t resource_handle = found->second;
+		views_.erase(found);
+		for (auto &entry : command_targets_)
+		{
+			CommandTargets &targets = entry.second;
+			for (uint64_t &target : targets.render_targets)
+				if (target == resource_handle) target = 0;
+			if (targets.depth_stencil == resource_handle) targets.depth_stencil = 0;
+		}
 	}
 
 	void ResourceTracker::LogFirstUse(ResourceInfo &info, bool depth_stencil)
@@ -84,17 +117,22 @@ namespace ngx_capture
 		if (device == nullptr || view.handle == 0)
 			return 0;
 
-		const reshade::api::resource resource = device->get_resource_from_view(view);
-		if (resource.handle == 0)
+		uint64_t resource_handle = 0;
+		const auto view_it = views_.find(ResourceKey{ device, view.handle });
+		if (view_it != views_.end())
+			resource_handle = view_it->second;
+		else
+			resource_handle = device->get_resource_from_view(view).handle;
+		if (resource_handle == 0)
 			return 0;
 
-		auto it = resources_.find(ResourceKey{ device, resource.handle });
+		auto it = resources_.find(ResourceKey{ device, resource_handle });
 		if (it == resources_.end())
 		{
 			// Some resources may predate add-on registration. Recover their descriptor on demand.
 			ResourceInfo info = {};
-			info.handle = resource.handle;
-			const reshade::api::resource_desc desc = device->get_resource_desc(resource);
+			info.handle = resource_handle;
+			const reshade::api::resource_desc desc = device->get_resource_desc(reshade::api::resource{ resource_handle });
 			info.is_texture = desc.type != reshade::api::resource_type::buffer;
 			info.usage = static_cast<uint32_t>(desc.usage);
 			info.is_render_target = HasUsage(desc.usage, reshade::api::resource_usage::render_target);
@@ -110,7 +148,7 @@ namespace ngx_capture
 			}
 			else
 				info.buffer_size = desc.buffer.size;
-			it = resources_.emplace(ResourceKey{ device, resource.handle }, info).first;
+			it = resources_.emplace(ResourceKey{ device, resource_handle }, info).first;
 		}
 
 		if (depth_stencil)
@@ -123,7 +161,7 @@ namespace ngx_capture
 			it->second.is_render_target = true;
 			LogFirstUse(it->second, false);
 		}
-		return resource.handle;
+		return resource_handle;
 	}
 
 	void ResourceTracker::BindTargets(reshade::api::command_list *cmd, uint32_t count,
@@ -213,6 +251,8 @@ namespace ngx_capture
 			else
 				++it;
 		}
+		for (auto it = views_.begin(); it != views_.end();)
+			if (it->first.device == device) it = views_.erase(it); else ++it;
 		for (auto it = command_owners_.begin(); it != command_owners_.end();)
 		{
 			if (it->second == device)
@@ -235,6 +275,16 @@ namespace ngx_capture
 	void OnDestroyResource(reshade::api::device *device, reshade::api::resource resource)
 	{
 		GetResourceTracker().Unregister(device, resource);
+	}
+
+	void OnInitResourceView(reshade::api::device *device, reshade::api::resource resource, reshade::api::resource_usage, const reshade::api::resource_view_desc &, reshade::api::resource_view view)
+	{
+		GetResourceTracker().RegisterView(device, resource, view);
+	}
+
+	void OnDestroyResourceView(reshade::api::device *device, reshade::api::resource_view view)
+	{
+		GetResourceTracker().UnregisterView(device, view);
 	}
 
 	void OnBindRenderTargets(reshade::api::command_list *cmd, uint32_t count,
