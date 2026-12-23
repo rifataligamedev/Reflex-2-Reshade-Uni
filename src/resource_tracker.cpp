@@ -90,9 +90,9 @@ namespace ngx_capture
 		for (auto &entry : command_targets_)
 		{
 			CommandTargets &targets = entry.second;
-			for (uint64_t &target : targets.render_targets)
-				if (target == resource_handle) target = 0;
-			if (targets.depth_stencil == resource_handle) targets.depth_stencil = 0;
+			for (size_t i = 0; i < targets.render_target_views.size(); ++i)
+				if (targets.render_target_views[i] == view.handle) targets.render_targets[i] = 0;
+			if (targets.depth_stencil_view == view.handle) targets.depth_stencil = 0;
 		}
 	}
 
@@ -177,9 +177,15 @@ namespace ngx_capture
 
 		CommandTargets targets;
 		targets.render_targets.reserve(count);
+		targets.render_target_views.reserve(count);
 		std::lock_guard<std::mutex> lock(mutex_);
 		for (uint32_t i = 0; i < count; ++i)
-			targets.render_targets.push_back(rtvs != nullptr ? ResolveView(device, rtvs[i], false) : 0);
+		{
+			const reshade::api::resource_view view = rtvs != nullptr ? rtvs[i] : reshade::api::resource_view{};
+			targets.render_target_views.push_back(view.handle);
+			targets.render_targets.push_back(ResolveView(device, view, false));
+		}
+		targets.depth_stencil_view = dsv.handle;
 		targets.depth_stencil = ResolveView(device, dsv, true);
 		const uint64_t command_key = reinterpret_cast<uint64_t>(cmd);
 		command_targets_[command_key] = std::move(targets);
