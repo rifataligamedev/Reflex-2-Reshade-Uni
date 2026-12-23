@@ -1,0 +1,72 @@
+// Resource tracking for generic NGX capture.
+// Adapted from the resource-lifetime and view-tracking design in CyGPUInspector.
+// Copyright (C) 2026 Cyberalien. Licensed under GNU AGPL v3 or later.
+// Original project: https://github.com/MrMybal/CyGPUInspector
+#pragma once
+
+#include <reshade.hpp>
+#include <cstdint>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace ngx_capture
+{
+	struct ResourceInfo
+	{
+		uint64_t handle = 0;
+		uint32_t format = 0;
+		uint32_t width = 0;
+		uint32_t height = 0;
+		uint32_t depth_or_layers = 0;
+		uint32_t mip_levels = 0;
+		uint32_t samples = 0;
+		uint32_t usage = 0;
+		uint64_t buffer_size = 0;
+		bool is_texture = false;
+		bool is_render_target = false;
+		bool is_depth_stencil = false;
+		bool seen_as_render_target = false;
+		bool seen_as_depth_stencil = false;
+	};
+
+	struct CommandTargets
+	{
+		std::vector<uint64_t> render_targets;
+		uint64_t depth_stencil = 0;
+	};
+
+	class ResourceTracker
+	{
+	public:
+		void Register(reshade::api::device *device, reshade::api::resource resource,
+		              const reshade::api::resource_desc &desc);
+		void Unregister(reshade::api::device *device, reshade::api::resource resource);
+		void BindTargets(reshade::api::command_list *cmd, uint32_t count,
+		                 const reshade::api::resource_view *rtvs, reshade::api::resource_view dsv);
+		void ResetCommandList(reshade::api::command_list *cmd);
+		void DestroyDevice(reshade::api::device *device);
+
+	private:
+		uint64_t ResolveView(reshade::api::device *device, reshade::api::resource_view view,
+		                     bool depth_stencil);
+		void LogFirstUse(ResourceInfo &info, bool depth_stencil);
+
+		std::mutex mutex_;
+		std::unordered_map<uint64_t, ResourceInfo> resources_;
+		std::unordered_map<uint64_t, reshade::api::device *> owners_;
+		std::unordered_map<uint64_t, CommandTargets> command_targets_;
+	};
+
+	ResourceTracker &GetResourceTracker();
+
+	void OnInitResource(reshade::api::device *device, const reshade::api::resource_desc &desc,
+	                    const reshade::api::subresource_data *initial_data,
+	                    reshade::api::resource_usage initial_state, reshade::api::resource resource);
+	void OnDestroyResource(reshade::api::device *device, reshade::api::resource resource);
+	void OnBindRenderTargets(reshade::api::command_list *cmd, uint32_t count,
+	                         const reshade::api::resource_view *rtvs, reshade::api::resource_view dsv);
+	void OnResetCommandList(reshade::api::command_list *cmd);
+	void OnDestroyDevice(reshade::api::device *device);
+}
