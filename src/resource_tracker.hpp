@@ -6,6 +6,7 @@
 
 #include <reshade.hpp>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -39,6 +40,21 @@ namespace ngx_capture
 
 	class ResourceTracker
 	{
+		struct ResourceKey
+		{
+			reshade::api::device *device = nullptr;
+			uint64_t handle = 0;
+			bool operator==(const ResourceKey &other) const noexcept { return device == other.device && handle == other.handle; }
+		};
+		struct ResourceKeyHash
+		{
+			size_t operator()(const ResourceKey &key) const noexcept
+			{
+				const size_t a = std::hash<void *>{}(key.device);
+				const size_t b = std::hash<uint64_t>{}(key.handle);
+				return a ^ (b + 0x9e3779b9u + (a << 6) + (a >> 2));
+			}
+		};
 	public:
 		void Register(reshade::api::device *device, reshade::api::resource resource,
 		              const reshade::api::resource_desc &desc);
@@ -54,9 +70,9 @@ namespace ngx_capture
 		void LogFirstUse(ResourceInfo &info, bool depth_stencil);
 
 		std::mutex mutex_;
-		std::unordered_map<uint64_t, ResourceInfo> resources_;
-		std::unordered_map<uint64_t, reshade::api::device *> owners_;
+		std::unordered_map<ResourceKey, ResourceInfo, ResourceKeyHash> resources_;
 		std::unordered_map<uint64_t, CommandTargets> command_targets_;
+		std::unordered_map<uint64_t, reshade::api::device *> command_owners_;
 	};
 
 	ResourceTracker &GetResourceTracker();
