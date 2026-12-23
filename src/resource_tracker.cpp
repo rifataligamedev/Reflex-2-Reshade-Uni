@@ -1,0 +1,205 @@
+// Resource tracking for generic NGX capture.
+// Adapted from CyGPUInspector's ResourceTracker and device-context tracking approach.
+// Copyright (C) 2026 Cyberalien. Licensed under GNU AGPL v3 or later.
+// Original project: https://github.com/MrMybal/CyGPUInspector
+
+#include "resource_tracker.hpp"
+#include <algorithm>
+
+namespace ngx_capture
+{
+	namespace
+	{
+		ResourceTracker g_tracker;
+
+		bool HasUsage(reshade::api::resource_usage value, reshade::api::resource_usage flag)
+		{
+			return (static_cast<uint32_t>(value) & static_cast<uint32_t>(flag)) != 0;
+		}
+	}
+
+	ResourceTracker &GetResourceTracker()
+	{
+		return g_tracker;
+	}
+
+	void ResourceTracker::Register(reshade::api::device *device, reshade::api::resource resource,
+	                               const reshade::api::resource_desc &desc)
+	{
+		if (resource.handle == 0 || device == nullptr)
+			return;
+
+		ResourceInfo info = {};
+		info.handle = resource.handle;
+		info.is_texture = desc.type != reshade::api::resource_type::buffer;
+		info.usage = static_cast<uint32_t>(desc.usage);
+		info.is_render_target = HasUsage(desc.usage, reshade::api::resource_usage::render_target);
+		info.is_depth_stencil = HasUsage(desc.usage, reshade::api::resource_usage::depth_stencil);
+		if (info.is_texture)
+		{
+			info.format = static_cast<uint32_t>(desc.texture.format);
+			info.width = desc.texture.width;
+			info.height = desc.texture.height;
+			info.depth_or_layers = desc.texture.depth_or_layers;
+			info.mip_levels = desc.texture.levels;
+			info.samples = desc.texture.samples;
+		}
+		else
+		{
+			info.buffer_size = desc.buffer.size;
+		}
+
+		std::lock_guard<std::mutex> lock(mutex_);
+		resources_[resource.handle] = info;
+		owners_[resource.handle] = device;
+	}
+
+	void ResourceTracker::Unregister(reshade::api::device *device, reshade::api::resource resource)
+	{
+		if (resource.handle == 0)
+			return;
+		std::lock_guard<std::mutex> lock(mutex_);
+		const auto owner = owners_.find(resource.handle);
+		if (owner != owners_.end() && owner->second == device)
+		{
+			owners_.erase(owner);
+			resources_.erase(resource.handle);
+		}
+	}
+
+	void ResourceTracker::LogFirstUse(ResourceInfo &info, bool depth_stencil)
+	{
+		bool &reported = depth_stencil ? info.seen_as_depth_stencil : info.seen_as_render_target;
+		if (reported)
+			return;
+		reported = true;
+
+		char message[256] = {};
+		snprintf(message, sizeof(message),
+			"Frame Warp: capture tracker found %s resource 0x%llX (%ux%u, format %u, samples %u)",
+			depth_stencil ? "depth/stencil" : "render-target",
+			static_cast<unsigned long long>(info.handle), info.width, info.height, info.format, info.samples);
+		reshade::log::message(reshade::log::level::info, message);
+	}
+
+	uint64_t ResourceTracker::ResolveView(reshade::api::device *device,
+	                                      reshade::api::resource_view view, bool depth_stencil)
+	{
+		if (device == nullptr || view.handle == 0)
+			return 0;
+
+		const reshade::api::resource resource = device->get_resource_from_view(view);
+		if (resource.handle == 0)
+			return 0;
+
+		auto it = resources_.find(resource.handle);
+		if (it == resources_.end())
+		{
+			// Some resources may predate add-on registration. Recover their descriptor on demand.
+			ResourceInfo info = {};
+			info.handle = resource.handle;
+			const reshade::api::resource_desc desc = device->get_resource_desc(resource);
+			info.is_texture = desc.type != reshade::api::resource_type::buffer;
+			info.usage = static_cast<uint32_t>(desc.usage);
+			info.is_render_target = HasUsage(desc.usage, reshade::api::resource_usage::render_target);
+			info.is_depth_stencil = HasUsage(desc.usage, reshade::api::resource_usage::depth_stencil);
+			if (info.is_texture)
+			{
+				info.format = static_cast<uint32_t>(desc.texture.format);
+				info.width = desc.texture.width;
+				info.height = desc.texture.height;
+				info.depth_or_layers = desc.texture.depth_or_layers;
+				info.mip_levels = desc.texture.levels;
+				info.samples = desc.texture.samples;
+			}
+			else
+				info.buffer_size = desc.buffer.size;
+			it = resources_.emplace(resource.handle, info).first;
+			owners_[resource.handle] = device;
+		}
+
+		if (depth_stencil)
+		{
+			it->second.is_depth_stencil = true;
+			LogFirstUse(it->second, true);
+		}
+		else
+		{
+			it->second.is_render_target = true;
+			LogFirstUse(it->second, false);
+		}
+		return resource.handle;
+	}
+
+	void ResourceTracker::BindTargets(reshade::api::command_list *cmd, uint32_t count,
+	                                  const reshade::api::resource_view *rtvs,
+	                                  reshade::api::resource_view dsv)
+	{
+		if (cmd == nullptr)
+			return;
+
+		reshade::api::device *device = cmd->get_device();
+		if (device == nullptr)
+			return;
+
+		CommandTargets targets;
+		targets.render_targets.reserve(count);
+		std::lock_guard<std::mutex> lock(mutex_);
+		for (uint32_t i = 0; i < count; ++i)
+			targets.render_targets.push_back(rtvs != nullptr ? ResolveView(device, rtvs[i], false) : 0);
+		targets.depth_stencil = ResolveView(device, dsv, true);
+		command_targets_[reinterpret_cast<uint64_t>(cmd)] = std::move(targets);
+	}
+
+	void ResourceTracker::ResetCommandList(reshade::api::command_list *cmd)
+	{
+		if (cmd == nullptr)
+			return;
+		std::lock_guard<std::mutex> lock(mutex_);
+		command_targets_.erase(reinterpret_cast<uint64_t>(cmd));
+	}
+
+	void ResourceTracker::DestroyDevice(reshade::api::device *device)
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		for (auto it = owners_.begin(); it != owners_.end();)
+		{
+			if (it->second == device)
+			{
+				resources_.erase(it->first);
+				it = owners_.erase(it);
+			}
+			else
+				++it;
+		}
+		command_targets_.clear();
+	}
+
+	void OnInitResource(reshade::api::device *device, const reshade::api::resource_desc &desc,
+	                    const reshade::api::subresource_data *, reshade::api::resource_usage,
+	                    reshade::api::resource resource)
+	{
+		GetResourceTracker().Register(device, resource, desc);
+	}
+
+	void OnDestroyResource(reshade::api::device *device, reshade::api::resource resource)
+	{
+		GetResourceTracker().Unregister(device, resource);
+	}
+
+	void OnBindRenderTargets(reshade::api::command_list *cmd, uint32_t count,
+	                         const reshade::api::resource_view *rtvs, reshade::api::resource_view dsv)
+	{
+		GetResourceTracker().BindTargets(cmd, count, rtvs, dsv);
+	}
+
+	void OnResetCommandList(reshade::api::command_list *cmd)
+	{
+		GetResourceTracker().ResetCommandList(cmd);
+	}
+
+	void OnDestroyDevice(reshade::api::device *device)
+	{
+		GetResourceTracker().DestroyDevice(device);
+	}
+}
