@@ -8581,6 +8581,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	// or read back GPU memory.
 	reshade::register_event<reshade::addon_event::init_resource>(ngx_capture::OnInitResource);
 	reshade::register_event<reshade::addon_event::destroy_resource>(ngx_capture::OnDestroyResource);
+	reshade::register_event<reshade::addon_event::init_resource_view>(ngx_capture::OnInitResourceView);
+	reshade::register_event<reshade::addon_event::destroy_resource_view>(ngx_capture::OnDestroyResourceView);
 	reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(ngx_capture::OnBindRenderTargets);
 	// Draw-level attribution is opt-in because it observes every draw call.
 	if (GetFileAttributesW(beside(L"framewarp-capture-discovery.on").c_str()) != INVALID_FILE_ATTRIBUTES)
