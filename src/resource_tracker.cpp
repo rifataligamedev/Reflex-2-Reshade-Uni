@@ -98,6 +98,9 @@ namespace ngx_capture
 		views_.erase(found);
 		for (auto &entry : command_targets_)
 		{
+			const auto owner = command_owners_.find(entry.first);
+			if (owner == command_owners_.end() || owner->second != device)
+				continue;
 			CommandTargets &targets = entry.second;
 			for (size_t i = 0; i < targets.render_target_views.size(); ++i)
 				if (targets.render_target_views[i] == view.handle) targets.render_targets[i] = 0;
