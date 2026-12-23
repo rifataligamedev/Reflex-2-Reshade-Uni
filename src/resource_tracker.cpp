@@ -68,7 +68,8 @@ namespace ngx_capture
 				++it;
 		for (auto &entry : command_targets_)
 		{
-			if (command_owners_[entry.first] != device)
+			const auto owner = command_owners_.find(entry.first);
+			if (owner == command_owners_.end() || owner->second != device)
 				continue;
 			CommandTargets &targets = entry.second;
 			for (uint64_t &target : targets.render_targets)
