@@ -30,6 +30,8 @@ namespace ngx_capture
 		bool is_depth_stencil = false;
 		bool seen_as_render_target = false;
 		bool seen_as_depth_stencil = false;
+		bool seen_in_draw = false;
+		uint64_t draw_calls = 0;
 	};
 
 	struct CommandTargets
@@ -61,6 +63,7 @@ namespace ngx_capture
 		void Unregister(reshade::api::device *device, reshade::api::resource resource);
 		void BindTargets(reshade::api::command_list *cmd, uint32_t count,
 		                 const reshade::api::resource_view *rtvs, reshade::api::resource_view dsv);
+		void RecordDraw(reshade::api::command_list *cmd);
 		void ResetCommandList(reshade::api::command_list *cmd);
 		void DestroyDevice(reshade::api::device *device);
 
@@ -83,6 +86,9 @@ namespace ngx_capture
 	void OnDestroyResource(reshade::api::device *device, reshade::api::resource resource);
 	void OnBindRenderTargets(reshade::api::command_list *cmd, uint32_t count,
 	                         const reshade::api::resource_view *rtvs, reshade::api::resource_view dsv);
+	bool OnDraw(reshade::api::command_list *cmd, uint32_t vertices, uint32_t instances, uint32_t first_vertex, uint32_t first_instance);
+	bool OnDrawIndexed(reshade::api::command_list *cmd, uint32_t indices, uint32_t instances, uint32_t first_index, int32_t vertex_offset, uint32_t first_instance);
+	bool OnDrawIndirect(reshade::api::command_list *cmd, reshade::api::indirect_command type, reshade::api::resource argument_buffer, uint64_t offset, uint32_t draw_count, uint32_t stride);
 	void OnResetCommandList(reshade::api::command_list *cmd);
 	void OnDestroyDevice(reshade::api::device *device);
 }
