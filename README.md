@@ -100,6 +100,8 @@ Close the game. Run setup and choose **Uninstall** for a managed installation. F
 
 For bug reports, include the game version, GPU, driver, base FPS, multiplier, timing mode, HDR setting and relevant `[Frame Warp]` lines from `bin\x64\ReShade.log`. Review logs for personal paths before sharing.
 
+The separate [experimental generic NGX capture work](docs/generic-ngx-capture.md) is development-only; it does not currently present warped frames.
+
 **Single-player Cyberpunk 2077 only.** FrameWarp hooks game functions and modifies HUD shaders in memory. Never load it into an anti-cheat or online game, including THE FINALS.
 
 The combined add-on source is licensed under [AGPL-3.0-or-later](LICENSE). Original MIT notices are preserved in [LICENSE-MIT](LICENSE-MIT), and third-party attributions are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The NVIDIA runtime is obtained separately. This project is independent of NVIDIA, Embark Studios, CD PROJEKT RED and ReShade.
