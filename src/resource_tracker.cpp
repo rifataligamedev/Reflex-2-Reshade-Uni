@@ -133,6 +133,12 @@ namespace ngx_capture
 			if (owner != command_owners_.end() && owner->second == device)
 				entry.second.erase(resource.handle);
 		}
+		for (auto &entry : queue_resource_states_)
+		{
+			const auto owner = queue_owners_.find(entry.first);
+			if (owner != queue_owners_.end() && owner->second == device)
+				entry.second.erase(resource.handle);
+		}
 	}
 
 	void ResourceTracker::RegisterView(reshade::api::device *device, reshade::api::resource resource,
@@ -863,13 +869,56 @@ namespace ngx_capture
 		}
 	}
 
-	void ResourceTracker::Present(reshade::api::swapchain *swapchain)
+
+	void ResourceTracker::ExecuteCommandList(reshade::api::command_queue *queue, reshade::api::command_list *cmd)
+	{
+		if (queue == nullptr || cmd == nullptr)
+			return;
+		reshade::api::device *device = queue->get_device();
+		if (device == nullptr || cmd->get_device() != device)
+			return;
+
+		const uint64_t command_key = reinterpret_cast<uint64_t>(cmd);
+		std::lock_guard<std::mutex> lock(mutex_);
+		command_owners_[command_key] = device;
+		queue_owners_[queue] = device;
+		const auto states = command_resource_states_.find(command_key);
+		if (states == command_resource_states_.end())
+			return;
+
+		auto &submitted_states = queue_resource_states_[queue];
+		for (const auto &state : states->second)
+			submitted_states[state.first] = state.second;
+	}
+
+	void ResourceTracker::ExecuteSecondaryCommandList(reshade::api::command_list *cmd,
+	                                                   reshade::api::command_list *secondary)
+	{
+		if (cmd == nullptr || secondary == nullptr)
+			return;
+		reshade::api::device *device = cmd->get_device();
+		if (device == nullptr || secondary->get_device() != device)
+			return;
+
+		const uint64_t command_key = reinterpret_cast<uint64_t>(cmd);
+		const uint64_t secondary_key = reinterpret_cast<uint64_t>(secondary);
+		std::lock_guard<std::mutex> lock(mutex_);
+		command_owners_[command_key] = device;
+		const auto secondary_states = command_resource_states_.find(secondary_key);
+		if (secondary_states == command_resource_states_.end())
+			return;
+		auto &primary_states = command_resource_states_[command_key];
+		for (const auto &state : secondary_states->second)
+			primary_states[state.first] = state.second;
+	}
+
+	void ResourceTracker::Present(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain)
 	{
 		if (swapchain == nullptr)
 			return;
 
 		reshade::api::device *device = swapchain->get_device();
-		if (device == nullptr)
+		if (device == nullptr || (queue != nullptr && queue->get_device() != device))
 			return;
 
 		// Snapshot this present's draw counts. Draw callbacks for the next frame
@@ -877,6 +926,7 @@ namespace ngx_capture
 		std::unordered_map<uint64_t, uint64_t> frame_draws;
 		std::unordered_set<uint64_t> frame_shader_reads;
 		std::unordered_map<uint64_t, std::unordered_map<uint64_t, uint64_t>> frame_target_constant_buffers;
+		std::unordered_map<uint64_t, uint32_t> submitted_resource_states;
 		uint64_t frame = 0;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
@@ -890,6 +940,9 @@ namespace ngx_capture
 			const auto pending_links = pending_frame_target_constant_buffers_.find(device);
 			if (pending_links != pending_frame_target_constant_buffers_.end())
 				frame_target_constant_buffers.swap(pending_links->second);
+			const auto queue_states = queue_resource_states_.find(queue);
+			if (queue_states != queue_resource_states_.end())
+				submitted_resource_states = queue_states->second;
 			for (const auto &owner : command_owners_)
 				if (owner.second == device)
 					command_rendered_targets_[owner.first].clear();
@@ -968,7 +1021,17 @@ namespace ngx_capture
 					[](const auto &a, const auto &b) { return a.second > b.second; });
 				if (ranked.size() > 6)
 					ranked.resize(6);
-				observations.push_back(TargetBufferObservation{ info.handle, depth_stencil, std::move(ranked) });
+				TargetBufferObservation observation;
+				observation.target_handle = info.handle;
+				observation.depth_stencil = depth_stencil;
+				const auto submitted = submitted_resource_states.find(info.handle);
+				if (submitted != submitted_resource_states.end())
+				{
+					observation.queue_state_known = true;
+					observation.queue_state = submitted->second;
+				}
+				observation.buffers = std::move(ranked);
+				observations.push_back(std::move(observation));
 			};
 			if (info.seen_as_render_target)
 				queue_buffer_observation(false);
@@ -1073,6 +1136,16 @@ namespace ngx_capture
 			if (it->first.device == device) it = descriptor_table_constant_buffers_.erase(it); else ++it;
 		for (auto it = descriptor_table_shader_resources_.begin(); it != descriptor_table_shader_resources_.end();)
 			if (it->first.device == device) it = descriptor_table_shader_resources_.erase(it); else ++it;
+		for (auto it = queue_owners_.begin(); it != queue_owners_.end();)
+		{
+			if (it->second == device)
+			{
+				queue_resource_states_.erase(it->first);
+				it = queue_owners_.erase(it);
+			}
+			else
+				++it;
+		}
 		pending_frame_draws_.erase(device);
 		pending_frame_target_constant_buffers_.erase(device);
 		frame_counters_.erase(device);
@@ -1183,9 +1256,19 @@ namespace ngx_capture
 		GetResourceTracker().RecordBarrier(cmd, count, resources, old_states, new_states);
 	}
 
-	void OnPresent(reshade::api::swapchain *swapchain)
+	void OnExecuteCommandList(reshade::api::command_queue *queue, reshade::api::command_list *cmd)
 	{
-		GetResourceTracker().Present(swapchain);
+		GetResourceTracker().ExecuteCommandList(queue, cmd);
+	}
+
+	void OnExecuteSecondaryCommandList(reshade::api::command_list *cmd, reshade::api::command_list *secondary)
+	{
+		GetResourceTracker().ExecuteSecondaryCommandList(cmd, secondary);
+	}
+
+	void OnPresent(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain)
+	{
+		GetResourceTracker().Present(queue, swapchain);
 	}
 
 	void OnResetCommandList(reshade::api::command_list *cmd)
