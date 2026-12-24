@@ -51,6 +51,16 @@ namespace ngx_capture
 		uint64_t depth_stencil_view = 0;
 	};
 
+	struct CommandConstantBufferBinding
+	{
+		uint32_t stages = 0;
+		uint64_t layout = 0;
+		uint32_t layout_param = 0;
+		uint32_t binding = 0;
+		uint32_t array_offset = 0;
+		uint64_t resource_handle = 0;
+	};
+
 	class ResourceTracker
 	{
 		struct ResourceKey
@@ -86,6 +96,9 @@ namespace ngx_capture
 		void BindTargets(reshade::api::command_list *cmd, uint32_t count,
 		                 const reshade::api::resource_view *rtvs, reshade::api::resource_view dsv);
 		void RecordDraw(reshade::api::command_list *cmd);
+		void BindConstantBuffers(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
+		                         reshade::api::pipeline_layout layout, uint32_t layout_param,
+		                         const reshade::api::descriptor_table_update &update);
 		void RecordBarrier(reshade::api::command_list *cmd, uint32_t count,
 		                   const reshade::api::resource *resources,
 		                   const reshade::api::resource_usage *old_states,
@@ -107,7 +120,10 @@ namespace ngx_capture
 		// Explicit resource states are command-list-local: different lists can be
 		// recorded concurrently and may describe different points in the frame.
 		std::unordered_map<uint64_t, std::unordered_map<uint64_t, uint32_t>> command_resource_states_;
+		std::unordered_map<uint64_t, std::vector<CommandConstantBufferBinding>> command_constant_buffers_;
 		std::unordered_map<reshade::api::device *, std::unordered_map<uint64_t, uint64_t>> pending_frame_draws_;
+		std::unordered_map<reshade::api::device *,
+			std::unordered_map<uint64_t, std::unordered_map<uint64_t, uint64_t>>> pending_frame_target_constant_buffers_;
 		std::unordered_map<reshade::api::device *, std::unordered_set<uint64_t>> pending_frame_shader_reads_;
 		std::unordered_map<reshade::api::device *, uint64_t> frame_counters_;
 	};
@@ -125,6 +141,9 @@ namespace ngx_capture
 	bool OnDraw(reshade::api::command_list *cmd, uint32_t vertices, uint32_t instances, uint32_t first_vertex, uint32_t first_instance);
 	bool OnDrawIndexed(reshade::api::command_list *cmd, uint32_t indices, uint32_t instances, uint32_t first_index, int32_t vertex_offset, uint32_t first_instance);
 	bool OnDrawIndirect(reshade::api::command_list *cmd, reshade::api::indirect_command type, reshade::api::resource argument_buffer, uint64_t offset, uint32_t draw_count, uint32_t stride);
+	void OnPushDescriptors(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
+	                      reshade::api::pipeline_layout layout, uint32_t layout_param,
+	                      const reshade::api::descriptor_table_update &update);
 	void OnBarrier(reshade::api::command_list *cmd, uint32_t count,
 	               const reshade::api::resource *resources,
 	               const reshade::api::resource_usage *old_states,
