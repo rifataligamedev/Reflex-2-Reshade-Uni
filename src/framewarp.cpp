@@ -7579,7 +7579,7 @@ static void look_write()
 // HUD's real cover from the game's own blending has to be built on.
 struct HudPipeline
 {
-	bool blend = false, depth = false;
+	bool blend = false, depth = false, depth_state_known = false;
 	uint8_t src = 0, dst = 0, op = 0, src_alpha = 0, dst_alpha = 0, op_alpha = 0, mask = 0;
 	uint32_t targets = 0, format = 0;
 };
@@ -7637,7 +7637,10 @@ static void hudlook_pipeline(reshade::api::device *, reshade::api::pipeline_layo
 			info.format = static_cast<uint32_t>(static_cast<const reshade::api::format *>(one.data)[0]);
 		}
 		else if (one.type == reshade::api::pipeline_subobject_type::depth_stencil_state)
+		{
 			info.depth = static_cast<const reshade::api::depth_stencil_desc *>(one.data)->depth_enable;
+			info.depth_state_known = true;
+		}
 	}
 	if (!drawn)
 		return;
@@ -9223,7 +9226,7 @@ static bool capture_hud_observe_draw(reshade::api::command_list *list)
 		 pipeline.dst == static_cast<uint8_t>(reshade::api::blend_factor::zero));
 	// A HUD candidate must blend over the scene without depth testing. Treat
 	// depth-tested translucent geometry as scene content, not as the HUD edge.
-	const bool alpha_blend = pipeline.blend && !pipeline.depth &&
+	const bool alpha_blend = pipeline.blend && pipeline.depth_state_known && !pipeline.depth &&
 		((pipeline.src == static_cast<uint8_t>(reshade::api::blend_factor::source_alpha) &&
 		  pipeline.dst == static_cast<uint8_t>(reshade::api::blend_factor::one_minus_source_alpha)) ||
 		 (pipeline.src == static_cast<uint8_t>(reshade::api::blend_factor::one) &&
