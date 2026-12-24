@@ -8153,13 +8153,14 @@ static void update_camera_mouse_axis(CameraMouseAxisCalibration &axis, int64_t c
 			axis.trust = axis.trust > 3 ? axis.trust - 3 : 0;
 	}
 
-	if (count_magnitude < 6.0 || count_magnitude > 4000.0 ||
-		std::fabs(rotation) < 0.0008726646)
+	if (count_magnitude < 6.0 || count_magnitude > 4000.0)
 		return;
 
+	// A consistently near-zero component is useful calibration data too:
+	// it tells the predictor that this mouse axis does not rotate that matrix
+	// component, rather than leaving the component permanently uncalibrated.
 	const double sample = rotation / static_cast<double>(counts);
-	if (!std::isfinite(sample) || std::fabs(sample) < 8.726646e-6 ||
-		std::fabs(sample) > 0.08726646)
+	if (!std::isfinite(sample) || std::fabs(sample) > 0.08726646)
 		return;
 
 	axis.samples[axis.next] = sample;
@@ -8174,9 +8175,9 @@ static void update_camera_mouse_axis(CameraMouseAxisCalibration &axis, int64_t c
 	const double median = sorted[axis.count / 2];
 	uint32_t agree = 0;
 	for (uint32_t i = 0; i < axis.count; ++i)
-		if (std::fabs(sorted[i] - median) <= 0.18 * std::fabs(median))
+		if (std::fabs(sorted[i] - median) <= std::max(1.0e-5, 0.18 * std::fabs(median)))
 			++agree;
-	if (std::fabs(median) > 1.745329e-5 && agree * 10 >= axis.count * 6)
+	if (agree * 10 >= axis.count * 6)
 	{
 		axis.radians_per_count = median;
 		axis.known = true;
