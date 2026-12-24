@@ -75,9 +75,14 @@ namespace ngx_capture
 				target.second.erase(resource.handle);
 		}
 		for (auto &command : command_constant_buffers_)
+		{
+			const auto owner = command_owners_.find(command.first);
+			if (owner == command_owners_.end() || owner->second != device)
+				continue;
 			command.second.erase(std::remove_if(command.second.begin(), command.second.end(),
 				[&](const CommandConstantBufferBinding &binding) { return binding.resource_handle == resource.handle; }),
 				command.second.end());
+		}
 		for (auto it = views_.begin(); it != views_.end();)
 			if (it->first.device == device && it->second.resource_handle == resource.handle)
 				it = views_.erase(it);
