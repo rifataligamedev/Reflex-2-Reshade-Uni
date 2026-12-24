@@ -9365,9 +9365,9 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 		probe.height = height;
 		probe.depthWidth = static_cast<uint32_t>(depth_desc.Width);
 		probe.depthHeight = depth_desc.Height;
-		// Use the camera matrices paired with this exact scene target. Until
-		// mouse-to-angle calibration is trustworthy, target equals rendered:
-		// never invent a rotation scale or extrapolate from raw counts alone.
+		// Use matrices paired with this exact scene target. A target-view
+		// correction is supplied only after the rolling mouse prediction model
+		// has independently passed its recent error checks.
 		probe.renderedWorldToView = camera.view;
 		probe.renderedViewToClip = camera.projection;
 		probe.targetWorldToView = target_view != nullptr ? target_view : camera.view;
@@ -9387,6 +9387,8 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 		{
 			if (!g_capture_ngx_probe_done)
 				logf("Frame Warp: NGX accepted a pre-HUD colour capture, matched depth and camera matrices in an off-screen evaluation; output was not presented");
+			if (target_view != nullptr && target_view != camera.view)
+				logf("Frame Warp: NGX accepted a calibrated post-snapshot camera correction in the off-screen evaluation; output was not presented");
 			g_capture_ngx_probe_done = true;
 		}
 		else if (!g_capture_ngx_probe_done)
@@ -9587,8 +9589,6 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	}
 	capture_ngx_camera_probe(native_device, g_capture_list.Get(), g_capture_colour.Get(),
 		g_capture_depth.Get(), pair.width, pair.height, camera, target_view);
-	if (target_view != camera.view)
-		logf("Frame Warp: submitted calibrated post-snapshot mouse correction to off-screen NGX evaluation; output was not presented");
 	if (FAILED(g_capture_list->Close()))
 	{
 		g_capture_failed = true;
