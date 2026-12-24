@@ -16,6 +16,8 @@ When the opt-in discovery marker is present, the add-on:
 7. Serializes access to shared capture resources, but draw/present callbacks use a non-blocking lock: if another capture operation owns the resources, that frame is skipped instead of stalling the game thread.
 8. Checks texture dimensions, array/mip/sample layout and supported copy-format compatibility before issuing D3D12 copies.
 
+After the off-screen NGX probe succeeds once, repeated evaluations stop to avoid unnecessary per-frame GPU work. Failed probes retry at most once per second. A one-shot dump request forces a fresh evaluation.
+
 The NGX output is currently an off-screen probe. **It is never presented to the game window.** An accepted NGX evaluation proves only that the runtime accepted the supplied resources and parameters; it does not prove the image is visually correct.
 
 ## Opt-in files
@@ -26,6 +28,7 @@ Place marker files beside the add-on DLL:
 - `framewarp-trace.on` — writes diagnostic rows to `framewarp-trace.csv`.
 - `framewarp-depth-inverted.on` — explicitly tells the probe to treat depth as inverted/reversed. Without it, normal depth is used.
 - `framewarp-capture-dump.on` — requests a one-shot asynchronous readback of the next accepted colour/depth capture and, if NGX accepts the evaluation, its off-screen output. The files are written beside the add-on after the GPU fence completes.
+- `framewarp-capture-scene-fallback.on` — if no valid pre-HUD copy exists, allows an opt-in copy from a fresh non-backbuffer scene target at present time. This may already contain HUD/UI; it is **not guaranteed HUD-less**. Enable `framewarp-capture-dump.on` as well to inspect the result. This fallback remains diagnostic-only and is never presented.
 
 The dump creates `framewarp-capture-colour.raw`, `framewarp-capture-depth.raw`, optional `framewarp-capture-output.raw`, and `framewarp-capture.txt` metadata. Rows are tightly packed; use the recorded dimensions, DXGI formats and row-byte values to interpret the raw files. It overwrites the previous dump. File writing happens on a later present and may cause a one-time hitch; remove the marker after the dump.
 
@@ -57,6 +60,7 @@ A submitted capture is not necessarily a successful NGX evaluation. An NGX evalu
 - Colour/depth formats, dimensions, resource states and freshness are deliberately checked strictly. Unsupported or ambiguous candidates are skipped.
 - The selected scene target must match the current swapchain backbuffer dimensions. Lower-resolution internal render targets are rejected rather than passed to NGX as if they were present-sized images.
 - HUD detection currently recognises a limited alpha-blend pattern and requires a known depth-disabled pipeline state. Games with different HUD composition may not be detected.
+- The scene-source fallback is disabled by default and cannot prove HUD separation. Treat its NGX output as contaminated until the dump confirms otherwise.
 - The camera matrix pairing and mouse calibration are generic heuristics. They still need validation against real game captures.
 - Enhanced-barrier state tracking and broad multi-queue synchronization are not complete.
 - Depth inversion is a manual opt-in, not an inferred property.
