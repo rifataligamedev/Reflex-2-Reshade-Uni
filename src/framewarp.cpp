@@ -8905,7 +8905,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 			camera = found->second;
 	}
 	if (!pair.native_resources_valid || !pair.colour_resource || !pair.depth_resource ||
-		!camera.has_view || !camera.has_projection ||
+		!camera.has_view || !camera.has_projection || !camera.view_input_snapshot_stable ||
 		camera.view_buffer != pair.view_buffer || camera.projection_buffer != pair.projection_buffer ||
 		now < camera.view_updated_at_ms || now - camera.view_updated_at_ms > 250 ||
 		now < camera.projection_updated_at_ms || now - camera.projection_updated_at_ms > 10000)
@@ -8915,9 +8915,12 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	// boundary. If reports arrived or were consumed after that snapshot, the
 	// camera may no longer represent the input state for this captured frame.
 	// Defer rather than guessing a mouse-count-to-radian conversion.
-	const uint64_t input_took = g_game_took.load(std::memory_order_acquire);
-	const uint64_t input_arrived = g_arrived_count.load(std::memory_order_acquire);
-	if (camera.view_game_took != input_took || camera.view_arrived_count != input_arrived ||
+	const uint64_t input_took_before = g_game_took.load(std::memory_order_acquire);
+	const uint64_t input_arrived_before = g_arrived_count.load(std::memory_order_acquire);
+	const uint64_t input_took_after = g_game_took.load(std::memory_order_acquire);
+	const uint64_t input_arrived_after = g_arrived_count.load(std::memory_order_acquire);
+	if (input_took_before != input_took_after || input_arrived_before != input_arrived_after ||
+		camera.view_game_took != input_took_after || camera.view_arrived_count != input_arrived_after ||
 		camera.view_game_took != camera.view_arrived_count)
 		return;
 
