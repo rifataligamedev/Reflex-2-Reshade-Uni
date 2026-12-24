@@ -25,6 +25,9 @@ Place marker files beside the add-on DLL:
 - `framewarp-capture-discovery.on` — enables generic resource/draw discovery and the experimental capture path. Draw-level discovery can add overhead.
 - `framewarp-trace.on` — writes diagnostic rows to `framewarp-trace.csv`.
 - `framewarp-depth-inverted.on` — explicitly tells the probe to treat depth as inverted/reversed. Without it, normal depth is used.
+- `framewarp-capture-dump.on` — requests a one-shot asynchronous readback of the next accepted colour/depth capture and, if NGX accepts the evaluation, its off-screen output. The files are written beside the add-on after the GPU fence completes.
+
+The dump creates `framewarp-capture-colour.raw`, `framewarp-capture-depth.raw`, optional `framewarp-capture-output.raw`, and `framewarp-capture.txt` metadata. Rows are tightly packed; use the recorded dimensions, DXGI formats and row-byte values to interpret the raw files. It overwrites the previous dump. File writing happens on a later present and may cause a one-time hitch; remove the marker after the dump.
 
 Depth orientation is **not automatically detected**. Do not enable the inverted marker merely because a game uses D3D12 or a particular depth format. Establish the correct mode from a known scene/game-specific evidence first.
 
@@ -48,7 +51,7 @@ A submitted capture is not necessarily a successful NGX evaluation. An NGX evalu
 - The camera matrix pairing and mouse calibration are generic heuristics. They still need validation against real game captures.
 - Enhanced-barrier state tracking and broad multi-queue synchronization are not complete.
 - Depth inversion is a manual opt-in, not an inferred property.
-- Frame presentation remains disabled.
+- The optional one-shot dump is diagnostic only; it does not change presentation. Frame presentation remains disabled.
 
 ## Validation plan
 
