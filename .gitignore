@@ -13,6 +13,11 @@ build/
 *.addon64
 *.log
 *.csv
+__pycache__/
+*.py[cod]
+framewarp-capture-*.raw
+framewarp-capture-*.png
+framewarp-capture.txt
 *.bmp
 installer/bin/
 installer/obj/
