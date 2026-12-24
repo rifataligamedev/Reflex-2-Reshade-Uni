@@ -8102,6 +8102,7 @@ static bool g_capture_dump_depth_inverted = false;
 static bool g_capture_dump_predicted = false;
 static bool g_capture_dump_ngx_accepted = false;
 static uint64_t g_capture_dump_at_ms = 0;
+static void flush_capture_dump();
 static std::unordered_set<uint64_t> g_camera_target_correlations;
 static std::unordered_set<uint64_t> g_camera_pair_correlations;
 static std::unordered_set<uint64_t> g_scene_pair_correlations;
