@@ -7933,8 +7933,21 @@ struct CameraMappedBuffer
 	uint64_t offset = 0;
 	uint64_t size = 0;
 };
+struct CameraMatrixCandidate
+{
+	bool has_view = false;
+	bool has_projection = false;
+	bool view_transposed = false;
+	bool projection_transposed = false;
+	float view[16] = {};
+	float projection[16] = {};
+	uint64_t view_offset = 0;
+	uint64_t projection_offset = 0;
+	uint64_t updated_at_ms = 0;
+};
 static std::unordered_map<CameraBufferKey, CameraMappedBuffer, CameraBufferKeyHash> g_camera_mapped_buffers;
 static std::unordered_map<CameraBufferKey, uint64_t, CameraBufferKeyHash> g_camera_buffer_scan_times;
+static std::unordered_map<CameraBufferKey, CameraMatrixCandidate, CameraBufferKeyHash> g_camera_matrix_candidates;
 
 static bool camera_view_matrix_shape(const float *m, bool transposed)
 {
@@ -7986,7 +7999,8 @@ static bool camera_projection_matrix_shape(const float *m, bool transposed)
 }
 
 static void scan_camera_matrix_data(const void *values, uint64_t byte_size,
-	uint64_t source_id, uint64_t source_byte_offset, uint32_t stages, const char *source_label)
+	uint64_t source_id, uint64_t source_byte_offset, uint32_t stages, const char *source_label,
+	reshade::api::device *source_device = nullptr, uint64_t source_buffer_handle = 0)
 {
 	if (!g_capture_discovery || values == nullptr || byte_size < 64)
 		return;
@@ -8029,6 +8043,31 @@ static void scan_camera_matrix_data(const void *values, uint64_t byte_size,
 		}
 		if (view_offset >= 0 && projection_offset >= 0)
 			break;
+	}
+
+	if (source_device != nullptr && source_buffer_handle != 0 && (view_offset >= 0 || projection_offset >= 0))
+	{
+		std::lock_guard<std::mutex> lock(g_camera_matrix_lock);
+		const CameraBufferKey key{ source_device, source_buffer_handle };
+		if (g_camera_matrix_candidates.size() >= 512 &&
+			g_camera_matrix_candidates.find(key) == g_camera_matrix_candidates.end())
+			g_camera_matrix_candidates.erase(g_camera_matrix_candidates.begin());
+		CameraMatrixCandidate &candidate = g_camera_matrix_candidates[key];
+		if (view_offset >= 0)
+		{
+			memcpy(candidate.view, data + view_offset, sizeof(candidate.view));
+			candidate.has_view = true;
+			candidate.view_transposed = view_transposed;
+			candidate.view_offset = source_byte_offset + static_cast<uint64_t>(view_offset) * sizeof(float);
+		}
+		if (projection_offset >= 0)
+		{
+			memcpy(candidate.projection, data + projection_offset, sizeof(candidate.projection));
+			candidate.has_projection = true;
+			candidate.projection_transposed = projection_transposed;
+			candidate.projection_offset = source_byte_offset + static_cast<uint64_t>(projection_offset) * sizeof(float);
+		}
+		candidate.updated_at_ms = GetTickCount64();
 	}
 
 	auto report = [&](int offset, uint64_t kind, bool transposed, const char *label)
@@ -8122,7 +8161,8 @@ static void on_unmap_camera_buffer(reshade::api::device *device, reshade::api::r
 	if (mapped.data != nullptr && mapped.size >= 64 && should_scan_camera_buffer(device, resource))
 	{
 		const uint8_t *bytes = static_cast<const uint8_t *>(mapped.data) + mapped.offset;
-		scan_camera_matrix_data(bytes, mapped.size, resource.handle, mapped.offset, 0, "mapped constant buffer");
+		scan_camera_matrix_data(bytes, mapped.size, resource.handle, mapped.offset, 0,
+			"mapped constant buffer", device, resource.handle);
 	}
 }
 
@@ -8138,7 +8178,8 @@ static bool on_update_camera_buffer(reshade::api::device *device, const void *da
 			const uint64_t available = buffer_size - dest_offset;
 			if (size == 0 || size > available)
 				size = available;
-			scan_camera_matrix_data(data, size, dest.handle, dest_offset, 0, "updated constant buffer");
+			scan_camera_matrix_data(data, size, dest.handle, dest_offset, 0,
+				"updated constant buffer", device, dest.handle);
 		}
 	}
 	return false;
@@ -8152,6 +8193,7 @@ static void on_destroy_camera_buffer(reshade::api::device *device, reshade::api:
 	const CameraBufferKey key{ device, resource.handle };
 	g_camera_mapped_buffers.erase(key);
 	g_camera_buffer_scan_times.erase(key);
+	g_camera_matrix_candidates.erase(key);
 }
 
 static void on_destroy_camera_device(reshade::api::device *device)
@@ -8163,6 +8205,8 @@ static void on_destroy_camera_device(reshade::api::device *device)
 		if (it->first.device == device) it = g_camera_mapped_buffers.erase(it); else ++it;
 	for (auto it = g_camera_buffer_scan_times.begin(); it != g_camera_buffer_scan_times.end();)
 		if (it->first.device == device) it = g_camera_buffer_scan_times.erase(it); else ++it;
+	for (auto it = g_camera_matrix_candidates.begin(); it != g_camera_matrix_candidates.end();)
+		if (it->first.device == device) it = g_camera_matrix_candidates.erase(it); else ++it;
 }
 
 static void on_push_constants(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
@@ -8175,7 +8219,8 @@ static void on_push_constants(reshade::api::command_list *cmd, reshade::api::sha
 	const uint64_t source_id = layout.handle ^ (static_cast<uint64_t>(layout_param) << 32) ^
 		(cmd != nullptr ? reinterpret_cast<uint64_t>(cmd->get_device()) : 0);
 	scan_camera_matrix_data(values, static_cast<uint64_t>(count) * sizeof(uint32_t), source_id,
-		static_cast<uint64_t>(first) * sizeof(uint32_t), static_cast<uint32_t>(stages), "graphics root constants");
+		static_cast<uint64_t>(first) * sizeof(uint32_t), static_cast<uint32_t>(stages),
+		"graphics root constants", cmd != nullptr ? cmd->get_device() : nullptr, 0);
 }
 
 static void on_present_inner(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain);static void on_present_inner(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain);
