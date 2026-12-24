@@ -66,6 +66,8 @@ namespace ngx_capture
 	{
 		uint64_t target_handle = 0;
 		bool depth_stencil = false;
+		bool queue_state_known = false;
+		uint32_t queue_state = 0;
 		std::vector<std::pair<uint64_t, uint64_t>> buffers;
 	};
 
@@ -143,7 +145,9 @@ namespace ngx_capture
 		                   const reshade::api::resource *resources,
 		                   const reshade::api::resource_usage *old_states,
 		                   const reshade::api::resource_usage *new_states);
-		void Present(reshade::api::swapchain *swapchain);
+		void ExecuteCommandList(reshade::api::command_queue *queue, reshade::api::command_list *cmd);
+		void ExecuteSecondaryCommandList(reshade::api::command_list *cmd, reshade::api::command_list *secondary);
+		void Present(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain);
 		void ResetCommandList(reshade::api::command_list *cmd);
 		void DestroyDevice(reshade::api::device *device);
 
@@ -162,6 +166,8 @@ namespace ngx_capture
 		// Explicit resource states are command-list-local: different lists can be
 		// recorded concurrently and may describe different points in the frame.
 		std::unordered_map<uint64_t, std::unordered_map<uint64_t, uint32_t>> command_resource_states_;
+		std::unordered_map<reshade::api::command_queue *, reshade::api::device *> queue_owners_;
+		std::unordered_map<reshade::api::command_queue *, std::unordered_map<uint64_t, uint32_t>> queue_resource_states_;
 		std::unordered_map<uint64_t, std::vector<CommandConstantBufferBinding>> command_constant_buffers_;
 		std::unordered_map<uint64_t, std::vector<CommandShaderResourceBinding>> command_shader_resources_;
 		std::unordered_map<uint64_t, std::unordered_set<uint64_t>> command_rendered_targets_;
@@ -203,7 +209,9 @@ namespace ngx_capture
 	               const reshade::api::resource *resources,
 	               const reshade::api::resource_usage *old_states,
 	               const reshade::api::resource_usage *new_states);
-	void OnPresent(reshade::api::swapchain *swapchain);
+	void OnExecuteCommandList(reshade::api::command_queue *queue, reshade::api::command_list *cmd);
+	void OnExecuteSecondaryCommandList(reshade::api::command_list *cmd, reshade::api::command_list *secondary);
+	void OnPresent(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain);
 	void OnResetCommandList(reshade::api::command_list *cmd);
 	void OnDestroyDevice(reshade::api::device *device);
 }
