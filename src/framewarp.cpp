@@ -9286,6 +9286,23 @@ static void capture_hud_execute(reshade::api::command_queue *queue, reshade::api
 		g_capture_hudless_queue.store(reinterpret_cast<uint64_t>(queue->get_native()), std::memory_order_release);
 }
 
+// Emit rate-limited capture diagnostics into framewarp-trace.csv when tracing is enabled.
+static void capture_trace(const char *event, const char *detail)
+{
+	if (g_trace == nullptr)
+		return;
+	static char previous[256] = {};
+	static uint64_t previous_at_ms = 0;
+	char key[256] = {};
+	_snprintf_s(key, sizeof(key), _TRUNCATE, "%s:%s", event, detail);
+	const uint64_t now = GetTickCount64();
+	if (strcmp(previous, key) == 0 && now >= previous_at_ms && now - previous_at_ms < 1000)
+		return;
+	strncpy_s(previous, key, _TRUNCATE);
+	previous_at_ms = now;
+	row("CAPTURE,%s,%s", event, detail);
+}
+
 // Capture the selected pair on the game's own direct queue. Copies stay on
 // the GPU, source states are restored, and a fence prevents allocator or
 // destination reuse while the previous capture is still running.
@@ -9437,17 +9454,28 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		if (calibration_found != g_camera_mouse_calibration.end())
 			calibration = calibration_found->second;
 	}
-	if (!pair.native_resources_valid || !pair.colour_resource || !pair.depth_resource ||
-		!g_capture_hudless_valid.load(std::memory_order_acquire) ||
+	if (!pair.native_resources_valid || !pair.colour_resource || !pair.depth_resource)
+	{
+		capture_trace("REJECT", "no-fresh-native-colour-depth-pair");
+		return;
+	}
+	if (!g_capture_hudless_valid.load(std::memory_order_acquire) ||
 		g_capture_hudless_queue.load(std::memory_order_acquire) != reinterpret_cast<uint64_t>(queue->get_native()) ||
 		g_capture_hudless_source.load(std::memory_order_acquire) != pair.colour_handle ||
 		now < g_capture_hudless_at_ms.load(std::memory_order_acquire) ||
-		now - g_capture_hudless_at_ms.load(std::memory_order_acquire) > 250 ||
-		!camera.has_view || !camera.has_projection || !camera.view_input_snapshot_stable ||
+		now - g_capture_hudless_at_ms.load(std::memory_order_acquire) > 250)
+	{
+		capture_trace("REJECT", "hudless-copy-missing-stale-or-wrong-queue");
+		return;
+	}
+	if (!camera.has_view || !camera.has_projection || !camera.view_input_snapshot_stable ||
 		camera.view_buffer != pair.view_buffer || camera.projection_buffer != pair.projection_buffer ||
 		now < camera.view_updated_at_ms || now - camera.view_updated_at_ms > 250 ||
 		now < camera.projection_updated_at_ms || now - camera.projection_updated_at_ms > 10000)
+	{
+		capture_trace("REJECT", "camera-pair-missing-stale-or-mismatched");
 		return;
+	}
 
 	// Accept newer input only when every report has been consumed and the
 	// camera-to-mouse model has already passed its rolling prediction checks.
@@ -9464,7 +9492,10 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		mouse_x_before != mouse_x_after || mouse_y_before != mouse_y_after ||
 		input_took_after < camera.view_game_took || input_arrived_after < camera.view_arrived_count ||
 		input_took_after != input_arrived_after || camera.view_game_took != camera.view_arrived_count)
+	{
+		capture_trace("REJECT", "input-snapshot-not-stable-or-not-fully-consumed");
 		return;
+	}
 
 	float predicted_view[16] = {};
 	const float *target_view = camera.view;
@@ -9473,7 +9504,10 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	if (dx_wide != 0.0L || dy_wide != 0.0L)
 	{
 		if (!calibration.prediction_reliable || std::fabs(dx_wide) > 4000.0L || std::fabs(dy_wide) > 4000.0L)
+		{
+			capture_trace("REJECT", "post-snapshot-input-without-trusted-bounded-model");
 			return;
+		}
 		const int64_t mouse_dx = static_cast<int64_t>(dx_wide);
 		const int64_t mouse_dy = static_cast<int64_t>(dy_wide);
 		double rotation[3] = {};
@@ -9482,24 +9516,45 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 			if (mouse_dx != 0)
 			{
 				const CameraMouseAxisCalibration &model = calibration.mouse_x_rotation[axis];
-				if (!model.known || model.trust < 3) return;
+				if (!model.known || model.trust < 3)
+				{
+					capture_trace("REJECT", "mouse-x-axis-calibration-below-trust-threshold");
+					return;
+				}
 				rotation[axis] += model.radians_per_count * static_cast<double>(mouse_dx);
 			}
 			if (mouse_dy != 0)
 			{
 				const CameraMouseAxisCalibration &model = calibration.mouse_y_rotation[axis];
-				if (!model.known || model.trust < 3) return;
+				if (!model.known || model.trust < 3)
+				{
+					capture_trace("REJECT", "mouse-y-axis-calibration-below-trust-threshold");
+					return;
+				}
 				rotation[axis] += model.radians_per_count * static_cast<double>(mouse_dy);
 			}
 		}
 		if (!apply_camera_rotation_delta(camera.view, rotation, predicted_view))
+		{
+			capture_trace("REJECT", "predicted-camera-matrix-invalid-or-excessive");
 			return;
+		}
+		char prediction[192] = {};
+		_snprintf_s(prediction, sizeof(prediction), _TRUNCATE,
+			"mouse=%lld/%lld rotation=%.6f/%.6f/%.6f trustX=%u/%u/%u trustY=%u/%u/%u",
+			static_cast<long long>(mouse_dx), static_cast<long long>(mouse_dy), rotation[0], rotation[1], rotation[2],
+			calibration.mouse_x_rotation[0].trust, calibration.mouse_x_rotation[1].trust, calibration.mouse_x_rotation[2].trust,
+			calibration.mouse_y_rotation[0].trust, calibration.mouse_y_rotation[1].trust, calibration.mouse_y_rotation[2].trust);
+		capture_trace("PREDICTION_ACCEPT", prediction);
 		target_view = predicted_view;
 	}
 
 	D3D12_RESOURCE_STATES depth_state;
 	if (!capture_native_state(pair.depth_access, depth_state))
+	{
+		capture_trace("REJECT", "depth-resource-state-unknown-or-unsupported");
 		return;
+	}
 
 	ID3D12CommandQueue *native_queue = reinterpret_cast<ID3D12CommandQueue *>(queue->get_native());
 	ID3D12Device *native_device = reinterpret_cast<ID3D12Device *>(device->get_native());
@@ -9568,14 +9623,21 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	case DXGI_FORMAT_R16_TYPELESS:
 	case DXGI_FORMAT_D16_UNORM:
 	case DXGI_FORMAT_R16_UNORM: depth_format = DXGI_FORMAT_R16_UNORM; break;
-	default: return; // Unknown depth encodings are not guessed.
+	default:
+		capture_trace("REJECT", "unknown-depth-format");
+		return; // Unknown depth encodings are not guessed.
 	}
 
 	const bool colour_mismatch = g_capture_colour == nullptr ||
 		g_capture_colour->GetDesc().Width != colour_desc.Width ||
 		g_capture_colour->GetDesc().Height != colour_desc.Height ||
 		g_capture_colour->GetDesc().Format != colour_format;
-	if (colour_mismatch) { g_capture_hudless_valid.store(false, std::memory_order_release); return; }
+	if (colour_mismatch)
+	{
+		capture_trace("REJECT", "pre-hud-colour-copy-missing-or-format-mismatch");
+		g_capture_hudless_valid.store(false, std::memory_order_release);
+		return;
+	}
 	const bool depth_resize = g_capture_depth == nullptr ||
 		g_capture_depth->GetDesc().Width != depth_desc.Width ||
 		g_capture_depth->GetDesc().Height != depth_desc.Height ||
@@ -9585,18 +9647,29 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		g_capture_depth = make_capture_texture(native_device, depth_format, depth_desc.Width, depth_desc.Height);
 		g_capture_output.Reset();
 		g_capture_ngx_probe_done = false;
-		if (!g_capture_depth) return;
+		if (!g_capture_depth)
+		{
+			capture_trace("REJECT", "depth-capture-texture-allocation-failed");
+			return;
+		}
 	}
 
 	if (FAILED(g_capture_allocator->Reset()) || FAILED(g_capture_list->Reset(g_capture_allocator.Get(), nullptr)))
 		return;
 	if (!copy_capture_texture(g_capture_list.Get(), depth_source, g_capture_depth.Get(), depth_state))
 	{
+		capture_trace("REJECT", "depth-gpu-copy-failed");
 		g_capture_failed = true;
 		return;
 	}
 	capture_ngx_camera_probe(native_device, g_capture_list.Get(), g_capture_colour.Get(),
 		g_capture_depth.Get(), pair.width, pair.height, camera, target_view);
+	char accepted[160] = {};
+	_snprintf_s(accepted, sizeof(accepted), _TRUNCATE,
+		"%ux%u colour=%u depth=%u predicted=%u depthInverted=0 outputPresented=0",
+		pair.width, pair.height, static_cast<unsigned>(colour_format), static_cast<unsigned>(depth_format),
+		target_view != camera.view ? 1u : 0u);
+	capture_trace("GPU_CAPTURE_SUBMITTED", accepted);
 	if (FAILED(g_capture_list->Close()))
 	{
 		g_capture_failed = true;
