@@ -9096,7 +9096,10 @@ static void capture_hud_pipeline(reshade::api::device *, reshade::api::pipeline_
 			info.dst = static_cast<uint8_t>(blend.dest_color_blend_factor[0]);
 		}
 		else if (one.type == reshade::api::pipeline_subobject_type::depth_stencil_state)
+		{
 			info.depth = static_cast<const reshade::api::depth_stencil_desc *>(one.data)->depth_enable;
+			info.depth_state_known = true;
+		}
 	}
 	std::lock_guard<std::mutex> lock(g_hudlook_lock);
 	g_hud_pipelines[pipeline.handle] = info;
