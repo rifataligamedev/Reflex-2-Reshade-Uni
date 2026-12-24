@@ -18,11 +18,8 @@ enum class Action { None, CaptureBeforeHud, InvalidateCapture };
 inline Action observe(State &state, bool overwriting, bool alpha_blended, std::uint64_t pipeline) {
     if (overwriting) {
         if (state.step == 2) {
-            if (pipeline == state.scene_pipeline) {
-                state.step = 3;
-                return Action::InvalidateCapture;
-            }
-            return Action::None;
+            state.step = 3;
+            return Action::InvalidateCapture;
         }
         if (state.step != 3) {
             state.step = 1;
