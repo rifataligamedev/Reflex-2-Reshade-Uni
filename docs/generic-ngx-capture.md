@@ -29,6 +29,14 @@ Place marker files beside the add-on DLL:
 
 The dump creates `framewarp-capture-colour.raw`, `framewarp-capture-depth.raw`, optional `framewarp-capture-output.raw`, and `framewarp-capture.txt` metadata. Rows are tightly packed; use the recorded dimensions, DXGI formats and row-byte values to interpret the raw files. It overwrites the previous dump. File writing happens on a later present and may cause a one-time hitch; remove the marker after the dump.
 
+Convert the raw files into viewable PNGs with the included standard-library-only inspector:
+
+```powershell
+python tools/inspect_capture_dump.py "[folder containing the dump]"
+```
+
+It creates colour, depth and (when available) NGX output PNGs. FP16 colour uses a simple display tone map for inspection, not a color-managed HDR conversion. The Windows CI also runs synthetic conversion tests.
+
 Depth orientation is **not automatically detected**. Do not enable the inverted marker merely because a game uses D3D12 or a particular depth format. Establish the correct mode from a known scene/game-specific evidence first.
 
 ## Reading the trace
