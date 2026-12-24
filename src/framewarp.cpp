@@ -8364,16 +8364,16 @@ namespace ngx_capture
 					if (!g_camera_target_correlations.insert(signature).second)
 						continue;
 
-					char message[384] = {};
+					char message[512] = {};
 					snprintf(message, sizeof(message),
-						"Frame Warp: target 0x%llX (%s) uses matrix-looking constant buffer 0x%llX (%sview, %sprojection, %llu draws); submitted queue state %s (0x%X); camera meaning and frame timing remain unverified",
+						"Frame Warp: target 0x%llX (%s) uses matrix-looking constant buffer 0x%llX (%sview, %sprojection, %llu draws); reported usage/access value %s (0x%X), not guaranteed native layout; camera meaning and frame timing remain unverified",
 						static_cast<unsigned long long>(observation.target_handle),
 						observation.depth_stencil ? "depth" : "colour",
 						static_cast<unsigned long long>(buffer.first),
 						view_fresh ? "" : "no ",
 						projection_fresh ? "" : "no ",
 						static_cast<unsigned long long>(buffer.second),
-						observation.queue_state_known ? "known" : "unknown",
+						observation.queue_state_known ? "tracked" : "untracked",
 						observation.queue_state);
 					messages.emplace_back(message);
 				}
