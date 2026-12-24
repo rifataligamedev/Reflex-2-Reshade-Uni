@@ -7975,6 +7975,20 @@ struct CameraTargetMatrixPair
 	uint64_t view_arrived_count = 0;
 	uint64_t view_input_sample_us = 0;
 };
+struct CameraMouseCalibration
+{
+	bool has_previous = false;
+	float previous_view[16] = {};
+	uint64_t previous_view_updated_at_ms = 0;
+	int64_t previous_mouse_x = 0;
+	int64_t previous_mouse_y = 0;
+	uint64_t previous_game_took = 0;
+	uint64_t previous_arrived_count = 0;
+	uint64_t samples = 0;
+	double total_angle = 0.0;
+	uint64_t total_abs_mouse_x = 0;
+	uint64_t total_abs_mouse_y = 0;
+};
 struct SceneTargetPairCandidate
 {
 	uint64_t colour_handle = 0;
@@ -8002,6 +8016,7 @@ static std::unordered_map<CameraBufferKey, CameraMappedBuffer, CameraBufferKeyHa
 static std::unordered_map<CameraBufferKey, uint64_t, CameraBufferKeyHash> g_camera_buffer_scan_times;
 static std::unordered_map<CameraBufferKey, CameraMatrixCandidate, CameraBufferKeyHash> g_camera_matrix_candidates;
 static std::unordered_map<CameraBufferKey, CameraTargetMatrixPair, CameraBufferKeyHash> g_camera_target_matrix_pairs;
+static std::unordered_map<CameraBufferKey, CameraMouseCalibration, CameraBufferKeyHash> g_camera_mouse_calibration;
 static std::unordered_map<CameraBufferKey, SceneTargetPairCandidate, CameraBufferKeyHash> g_scene_target_pairs;
 // A single non-blocking capture slot. If the GPU has not finished its previous
 // copy, this present is skipped rather than waiting or reusing live resources.
@@ -8019,6 +8034,42 @@ static bool g_capture_failed = false;
 static std::unordered_set<uint64_t> g_camera_target_correlations;
 static std::unordered_set<uint64_t> g_camera_pair_correlations;
 static std::unordered_set<uint64_t> g_scene_pair_correlations;
+
+// Estimate only the rotation magnitude between two normalized view matrices.
+// Reject non-orthonormal bases; matrix semantics and yaw/pitch axes remain unknown.
+static bool camera_rotation_delta(const float *previous, const float *current, double &angle)
+{
+	auto orthonormal = [](const float *m) {
+		for (int a = 0; a < 3; ++a)
+		{
+			double length = 0.0;
+			for (int k = 0; k < 3; ++k)
+				length += static_cast<double>(m[a * 4 + k]) * m[a * 4 + k];
+			if (std::fabs(length - 1.0) > 0.08)
+				return false;
+			for (int b = a + 1; b < 3; ++b)
+			{
+				double dot = 0.0;
+				for (int k = 0; k < 3; ++k)
+					dot += static_cast<double>(m[a * 4 + k]) * m[b * 4 + k];
+				if (std::fabs(dot) > 0.08)
+					return false;
+			}
+		}
+		return true;
+	};
+	if (!orthonormal(previous) || !orthonormal(current))
+		return false;
+	double trace = 0.0;
+	for (int a = 0; a < 3; ++a)
+		for (int b = 0; b < 3; ++b)
+			trace += static_cast<double>(previous[a * 4 + b]) * current[a * 4 + b];
+	const double cosine = (trace - 1.0) * 0.5;
+	if (!std::isfinite(cosine) || cosine < -1.001 || cosine > 1.001)
+		return false;
+	angle = std::acos(std::max(-1.0, std::min(1.0, cosine)));
+	return std::isfinite(angle);
+}
 
 static bool camera_view_matrix_shape(const float *m, bool transposed)
 {
@@ -8397,6 +8448,49 @@ namespace ngx_capture
 						if (g_camera_target_matrix_pairs.size() >= 256 &&
 							g_camera_target_matrix_pairs.find(target_key) == g_camera_target_matrix_pairs.end())
 							g_camera_target_matrix_pairs.erase(g_camera_target_matrix_pairs.begin());
+						// Compare consecutive snapshots for this exact colour target. This is
+						// diagnostic calibration only: require the game to have consumed
+						// every arrived report at both endpoints, then measure rotation
+						// magnitude without assuming yaw/pitch axes or sensitivity signs.
+						CameraMouseCalibration &calibration = g_camera_mouse_calibration[target_key];
+						if (calibration.has_previous &&
+							pair.view_updated_at_ms > calibration.previous_view_updated_at_ms &&
+							pair.view_updated_at_ms - calibration.previous_view_updated_at_ms <= 250 &&
+							pair.view_game_took == pair.view_arrived_count &&
+							calibration.previous_game_took == calibration.previous_arrived_count &&
+							pair.view_game_took > calibration.previous_game_took)
+						{
+							const int64_t mouse_dx = pair.view_mouse_x - calibration.previous_mouse_x;
+							const int64_t mouse_dy = pair.view_mouse_y - calibration.previous_mouse_y;
+							double angle = 0.0;
+							if ((mouse_dx != 0 || mouse_dy != 0) &&
+								camera_rotation_delta(calibration.previous_view, pair.view, angle) &&
+								angle >= 0.0001 && angle <= 0.5)
+							{
+								++calibration.samples;
+								calibration.total_angle += angle;
+								calibration.total_abs_mouse_x += static_cast<uint64_t>(std::llabs(mouse_dx));
+								calibration.total_abs_mouse_y += static_cast<uint64_t>(std::llabs(mouse_dy));
+								if (calibration.samples == 20 || calibration.samples == 100)
+								{
+									char message[320] = {};
+									snprintf(message, sizeof(message),
+										"Frame Warp: mouse/camera calibration observed %llu clean samples; accumulated camera rotation %.6f rad, absolute mouse counts X/Y %llu/%llu. Axis mapping and sensitivity remain unverified; target camera unchanged",
+										static_cast<unsigned long long>(calibration.samples),
+										calibration.total_angle,
+										static_cast<unsigned long long>(calibration.total_abs_mouse_x),
+										static_cast<unsigned long long>(calibration.total_abs_mouse_y));
+									messages.emplace_back(message);
+								}
+							}
+						}
+						memcpy(calibration.previous_view, pair.view, sizeof(calibration.previous_view));
+						calibration.previous_view_updated_at_ms = pair.view_updated_at_ms;
+						calibration.previous_mouse_x = pair.view_mouse_x;
+						calibration.previous_mouse_y = pair.view_mouse_y;
+						calibration.previous_game_took = pair.view_game_took;
+						calibration.previous_arrived_count = pair.view_arrived_count;
+						calibration.has_previous = true;
 						g_camera_target_matrix_pairs[target_key] = pair;
 
 						uint64_t signature = reinterpret_cast<uint64_t>(device);
