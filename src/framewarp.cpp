@@ -8072,6 +8072,8 @@ static ComPtr<ID3D12GraphicsCommandList> g_capture_list;
 static ComPtr<ID3D12Fence> g_capture_fence;
 static ComPtr<ID3D12Resource> g_capture_colour; // Pre-HUD scene copy.
 static ComPtr<ID3D12Resource> g_capture_depth;
+static ComPtr<ID3D12Resource> g_capture_ui_layer; // Diagnostic copy of the isolated alpha layer.
+static ComPtr<ID3D12Resource> g_capture_ui_source; // Retained until the capture fence completes.
 static std::atomic<uint64_t> g_capture_hudless_source{0};
 static std::atomic<uint64_t> g_capture_hudless_at_ms{0};
 static std::atomic<bool> g_capture_hudless_valid{false};
@@ -8111,10 +8113,11 @@ struct CaptureReadback
 	UINT height = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 };
-static CaptureReadback g_capture_dump_colour, g_capture_dump_depth, g_capture_dump_output;
+static CaptureReadback g_capture_dump_colour, g_capture_dump_depth, g_capture_dump_output, g_capture_dump_ui_layer;
 static bool g_capture_dump_pending = false;
 static bool g_capture_dump_done = false;
 static bool g_capture_dump_include_output = false;
+static bool g_capture_dump_include_ui = false;
 static bool g_capture_dump_depth_inverted = false;
 static bool g_capture_dump_predicted = false;
 static bool g_capture_dump_ngx_accepted = false;
@@ -8553,12 +8556,16 @@ static void on_destroy_camera_device(reshade::api::device *device)
 				logf("Frame Warp: pending capture dump discarded at device teardown because its GPU fence had not completed");
 		}
 		g_capture_colour.Reset();
+		g_capture_ui_layer.Reset();
+		g_capture_ui_source.Reset();
 		g_capture_dump_colour.buffer.Reset();
 		g_capture_dump_depth.buffer.Reset();
 		g_capture_dump_output.buffer.Reset();
+		g_capture_dump_ui_layer.buffer.Reset();
 		g_capture_dump_pending = false;
 		g_capture_dump_done = false;
 		g_capture_dump_include_output = false;
+		g_capture_dump_include_ui = false;
 		g_capture_dump_scene_fallback = false;
 		{
 			std::lock_guard<std::mutex> hud_lock(g_capture_hud_lock);
@@ -9587,15 +9594,19 @@ static void flush_capture_dump()
 	const bool depth_ok = write_capture_readback(g_capture_dump_depth, L"framewarp-capture-depth.raw");
 	const bool output_written = g_capture_dump_include_output &&
 		write_capture_readback(g_capture_dump_output, L"framewarp-capture-output.raw");
+	const bool ui_layer_written = g_capture_dump_include_ui &&
+		write_capture_readback(g_capture_dump_ui_layer, L"framewarp-capture-ui.raw");
 	const bool output_ok = !g_capture_dump_include_output || output_written;
 	if (!colour_ok) DeleteFileW(beside(L"framewarp-capture-colour.raw").c_str());
 	if (!depth_ok) DeleteFileW(beside(L"framewarp-capture-depth.raw").c_str());
 	if (!output_written) DeleteFileW(beside(L"framewarp-capture-output.raw").c_str());
+	if (!ui_layer_written) DeleteFileW(beside(L"framewarp-capture-ui.raw").c_str());
 
 	char metadata[1200] = {};
 	const int length = _snprintf_s(metadata, sizeof(metadata), _TRUNCATE,
 		"width=%llu\nheight=%u\ncolour_format=%u\ncolour_row_bytes=%llu\ndepth_format=%u\ndepth_row_bytes=%llu\n"
 		"output_format=%u\noutput_row_bytes=%llu\nngx_output_included=%u\nngx_accepted=%u\n"
+		"ui_layer_included=%u\nui_layer_format=%u\nui_layer_row_bytes=%llu\nui_layer_written=%u\n"
 		"scene_fallback_unverified=%u\ndepth_inverted=%u\ncamera_predicted=%u\ncapture_time_ms=%llu\n"
 		"colour_written=%u\ndepth_written=%u\noutput_written=%u\n",
 		static_cast<unsigned long long>(g_capture_dump_colour.width), g_capture_dump_colour.height,
@@ -9604,6 +9615,10 @@ static void flush_capture_dump()
 		g_capture_dump_include_output ? static_cast<unsigned>(g_capture_dump_output.format) : 0u,
 		g_capture_dump_include_output ? static_cast<unsigned long long>(g_capture_dump_output.row_bytes) : 0ull,
 		g_capture_dump_include_output ? 1u : 0u, g_capture_dump_ngx_accepted ? 1u : 0u,
+		g_capture_dump_include_ui ? 1u : 0u,
+		g_capture_dump_include_ui ? static_cast<unsigned>(g_capture_dump_ui_layer.format) : 0u,
+		g_capture_dump_include_ui ? static_cast<unsigned long long>(g_capture_dump_ui_layer.row_bytes) : 0ull,
+		ui_layer_written ? 1u : 0u,
 		g_capture_dump_scene_fallback ? 1u : 0u, g_capture_dump_depth_inverted ? 1u : 0u, g_capture_dump_predicted ? 1u : 0u,
 		static_cast<unsigned long long>(g_capture_dump_at_ms), colour_ok ? 1u : 0u, depth_ok ? 1u : 0u, output_written ? 1u : 0u);
 	bool metadata_ok = false;
@@ -9619,9 +9634,9 @@ static void flush_capture_dump()
 			CloseHandle(file);
 		}
 	}
-	logf("Frame Warp: one-shot capture dump %s (colour=%u depth=%u output=%u metadata=%u)",
+	logf("Frame Warp: one-shot capture dump %s (colour=%u depth=%u output=%u ui=%u metadata=%u)",
 		colour_ok && depth_ok && output_ok && metadata_ok ? "written" : "incomplete",
-		colour_ok ? 1u : 0u, depth_ok ? 1u : 0u, output_written ? 1u : 0u, metadata_ok ? 1u : 0u);
+		colour_ok ? 1u : 0u, depth_ok ? 1u : 0u, output_written ? 1u : 0u, ui_layer_written ? 1u : 0u, metadata_ok ? 1u : 0u);
 	g_capture_dump_pending = false;
 }
 
@@ -9765,8 +9780,9 @@ static bool capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 }
 
 static void capture_ui_layer_discovery(reshade::api::command_queue *queue, reshade::api::device *device,
-	reshade::api::swapchain *swapchain, uint64_t now)
+	reshade::api::swapchain *swapchain, uint64_t now, ComPtr<ID3D12Resource> &candidate_resource)
 {
+	candidate_resource.Reset();
 	if (!g_capture_ui_discovery || queue == nullptr || device == nullptr || swapchain == nullptr)
 		return;
 	ID3D12Device *native_device = reinterpret_cast<ID3D12Device *>(device->get_native());
@@ -9838,6 +9854,7 @@ static void capture_ui_layer_discovery(reshade::api::command_queue *queue, resha
 			static_cast<unsigned long long>(handle), observed.alpha_draws, static_cast<unsigned>(ui_desc.Format),
 			static_cast<unsigned>(ui_desc.Width), static_cast<unsigned>(ui_desc.Height));
 		capture_trace("UI_LAYER_CANDIDATE", detail);
+		candidate_resource = resource;
 		ui_candidate_found = true;
 		break;
 	}
@@ -9860,7 +9877,8 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	const bool dump_marker = GetFileAttributesW(beside(L"framewarp-capture-dump.on").c_str()) != INVALID_FILE_ATTRIBUTES;
 	const bool scene_fallback_marker = GetFileAttributesW(beside(L"framewarp-capture-scene-fallback.on").c_str()) != INVALID_FILE_ATTRIBUTES;
 	if (!dump_marker) g_capture_dump_done = false;
-	capture_ui_layer_discovery(queue, device, swapchain, GetTickCount64());
+	ComPtr<ID3D12Resource> ui_layer_source;
+	capture_ui_layer_discovery(queue, device, swapchain, GetTickCount64(), ui_layer_source);
 	if (g_capture_dump_pending && g_capture_fence != nullptr &&
 		g_capture_fence->GetCompletedValue() >= g_capture_sent)
 		flush_capture_dump();
@@ -10068,12 +10086,16 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 			return; // Keep the old device resources alive until its queue finishes.
 		}
 		g_capture_colour.Reset();
+		g_capture_ui_layer.Reset();
+		g_capture_ui_source.Reset();
 		g_capture_dump_colour.buffer.Reset();
 		g_capture_dump_depth.buffer.Reset();
 		g_capture_dump_output.buffer.Reset();
+		g_capture_dump_ui_layer.buffer.Reset();
 		g_capture_dump_pending = false;
 		g_capture_dump_done = false;
 		g_capture_dump_include_output = false;
+		g_capture_dump_include_ui = false;
 		g_capture_dump_scene_fallback = false;
 		{
 			std::lock_guard<std::mutex> hud_lock(g_capture_hud_lock);
@@ -10210,6 +10232,35 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 
 	if (FAILED(g_capture_allocator->Reset()) || FAILED(g_capture_list->Reset(g_capture_allocator.Get(), nullptr)))
 		return;
+	bool ui_layer_copied = false;
+	g_capture_ui_source.Reset();
+	if (dump_this_frame && ui_layer_source != nullptr)
+	{
+		uint32_t ui_usage = 0;
+		D3D12_RESOURCE_STATES ui_state = REST;
+		const D3D12_RESOURCE_DESC ui_desc = ui_layer_source->GetDesc();
+		if (ngx_capture::GetResourceTracker().GetQueueResourceState(device, queue,
+			reinterpret_cast<uint64_t>(ui_layer_source.Get()), ui_usage) && capture_native_state(ui_usage, ui_state) &&
+			ui_desc.Width == pair.width && ui_desc.Height == pair.height &&
+			ui_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && ui_desc.SampleDesc.Count == 1)
+		{
+			const DXGI_FORMAT ui_format = readable(ui_desc.Format);
+			const D3D12_RESOURCE_DESC old_ui_desc = g_capture_ui_layer != nullptr ? g_capture_ui_layer->GetDesc() : D3D12_RESOURCE_DESC{};
+			if (g_capture_ui_layer == nullptr || old_ui_desc.Width != ui_desc.Width || old_ui_desc.Height != ui_desc.Height || old_ui_desc.Format != ui_format)
+				g_capture_ui_layer = make_capture_texture(native_device, ui_format, ui_desc.Width, static_cast<uint32_t>(ui_desc.Height));
+			if (g_capture_ui_layer != nullptr && framewarp_capture::copy_desc_compatible(ui_desc, g_capture_ui_layer->GetDesc()) &&
+				copy_capture_texture(g_capture_list.Get(), ui_layer_source.Get(), g_capture_ui_layer.Get(), ui_state))
+			{
+				g_capture_ui_source = ui_layer_source;
+				ui_layer_copied = true;
+				capture_trace("UI_LAYER_COPY", "transparent alpha-layer copied for one-shot inspection; not supplied to NGX");
+			}
+			else
+				capture_trace("UI_LAYER_REJECT", "candidate texture could not be copied with a compatible format");
+		}
+		else
+			capture_trace("UI_LAYER_REJECT", "candidate queue state or copy shape was not safe");
+	}
 	if (scene_fallback && !copy_capture_texture(g_capture_list.Get(), colour_source, g_capture_colour.Get(), colour_state))
 	{
 		capture_trace("REJECT", "scene-fallback-colour-gpu-copy-failed");
@@ -10225,13 +10276,15 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	g_capture_ngx_probe_last_attempt_ms = GetTickCount64();
 	const bool ngx_accepted = capture_ngx_camera_probe(native_device, g_capture_list.Get(), g_capture_colour.Get(),
 		g_capture_depth.Get(), pair.width, pair.height, camera, target_view, depth_inverted, scene_fallback);
-	bool dump_colour_recorded = false, dump_depth_recorded = false, dump_output_recorded = false;
+	bool dump_colour_recorded = false, dump_depth_recorded = false, dump_output_recorded = false, dump_ui_layer_recorded = false;
 	if (dump_this_frame)
 	{
 		dump_colour_recorded = record_capture_readback(native_device, g_capture_list.Get(), g_capture_colour.Get(), g_capture_dump_colour);
 		dump_depth_recorded = record_capture_readback(native_device, g_capture_list.Get(), g_capture_depth.Get(), g_capture_dump_depth);
 		if (ngx_accepted && g_capture_output != nullptr)
 			dump_output_recorded = record_capture_readback(native_device, g_capture_list.Get(), g_capture_output.Get(), g_capture_dump_output);
+		if (ui_layer_copied && g_capture_ui_layer != nullptr)
+			dump_ui_layer_recorded = record_capture_readback(native_device, g_capture_list.Get(), g_capture_ui_layer.Get(), g_capture_dump_ui_layer);
 	}
 	if (FAILED(g_capture_list->Close()))
 	{
@@ -10252,6 +10305,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		g_capture_dump_pending = true;
 		g_capture_dump_done = true;
 		g_capture_dump_include_output = dump_output_recorded;
+		g_capture_dump_include_ui = dump_ui_layer_recorded;
 		g_capture_dump_depth_inverted = depth_inverted;
 		g_capture_dump_predicted = target_view != camera.view;
 		g_capture_dump_ngx_accepted = ngx_accepted;
