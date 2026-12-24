@@ -64,6 +64,9 @@ namespace ngx_capture
 		auto pending = pending_frame_draws_.find(device);
 		if (pending != pending_frame_draws_.end())
 			pending->second.erase(resource.handle);
+		auto pending_reads = pending_frame_shader_reads_.find(device);
+		if (pending_reads != pending_frame_shader_reads_.end())
+			pending_reads->second.erase(resource.handle);
 		for (auto it = views_.begin(); it != views_.end();)
 			if (it->first.device == device && it->second == resource.handle)
 				it = views_.erase(it);
@@ -254,6 +257,47 @@ namespace ngx_capture
 	}
 
 
+
+	void ResourceTracker::RecordBarrier(reshade::api::command_list *cmd, uint32_t count,
+	                                    const reshade::api::resource *resources,
+	                                    const reshade::api::resource_usage *old_states,
+	                                    const reshade::api::resource_usage *new_states)
+	{
+		if (cmd == nullptr || count == 0 || resources == nullptr || old_states == nullptr || new_states == nullptr)
+			return;
+
+		reshade::api::device *device = cmd->get_device();
+		if (device == nullptr)
+			return;
+
+		std::lock_guard<std::mutex> lock(mutex_);
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			const uint64_t handle = resources[i].handle;
+			if (handle == 0)
+				continue;
+
+			// A colour/depth target that becomes shader-readable is likely feeding
+			// a later pass. This is a useful D3D12/Vulkan signal, not proof that it
+			// is the final HUD-less scene input.
+			const bool was_output =
+				HasUsage(old_states[i], reshade::api::resource_usage::render_target) ||
+				HasUsage(old_states[i], reshade::api::resource_usage::depth_stencil_write);
+			const bool becomes_shader_read =
+				HasUsage(new_states[i], reshade::api::resource_usage::shader_resource);
+			if (!was_output || !becomes_shader_read)
+				continue;
+
+			const auto resource = resources_.find(ResourceKey{ device, handle });
+			if (resource == resources_.end() || !resource->second.is_texture)
+				continue;
+
+			resource->second.seen_shader_read_after_write = true;
+			++resource->second.shader_read_after_write_count;
+			pending_frame_shader_reads_[device].insert(handle);
+		}
+	}
+
 	void ResourceTracker::Present(reshade::api::swapchain *swapchain)
 	{
 		if (swapchain == nullptr)
@@ -266,15 +310,20 @@ namespace ngx_capture
 		// Snapshot this present's draw counts. Draw callbacks for the next frame
 		// may run concurrently and must not be cleared while this snapshot is processed.
 		std::unordered_map<uint64_t, uint64_t> frame_draws;
+		std::unordered_set<uint64_t> frame_shader_reads;
 		uint64_t frame = 0;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			frame = ++frame_counters_[device];
 			const auto pending = pending_frame_draws_.find(device);
-			if (pending == pending_frame_draws_.end() || pending->second.empty())
-				return;
-			frame_draws.swap(pending->second);
+			if (pending != pending_frame_draws_.end())
+				frame_draws.swap(pending->second);
+			const auto pending_reads = pending_frame_shader_reads_.find(device);
+			if (pending_reads != pending_frame_shader_reads_.end())
+				frame_shader_reads.swap(pending_reads->second);
 		}
+		if (frame_draws.empty())
+			return;
 
 		const reshade::api::resource back_buffer = swapchain->get_current_back_buffer();
 		if (back_buffer.handle == 0)
@@ -296,6 +345,14 @@ namespace ngx_capture
 
 			ResourceInfo &info = resource->second;
 			info.last_frame_draw_calls = entry.second;
+
+			// A D3D12 resource transition from render/depth output to shader read
+			// confirms that a later rendering pass consumes this target.
+			if (frame_shader_reads.find(entry.first) == frame_shader_reads.end())
+			{
+				info.consecutive_present_count = 0;
+				continue;
+			}
 
 			// The active back buffer is a presentation target, not the pre-UI scene
 			// input sought by generic capture.
@@ -375,6 +432,7 @@ namespace ngx_capture
 			if (it->first.device == device) it = views_.erase(it); else ++it;
 		pending_frame_draws_.erase(device);
 		frame_counters_.erase(device);
+		pending_frame_shader_reads_.erase(device);
 		for (auto it = command_owners_.begin(); it != command_owners_.end();)
 		{
 			if (it->second == device)
@@ -431,6 +489,14 @@ namespace ngx_capture
 	{
 		GetResourceTracker().RecordDraw(cmd);
 		return false;
+	}
+
+	void OnBarrier(reshade::api::command_list *cmd, uint32_t count,
+	               const reshade::api::resource *resources,
+	               const reshade::api::resource_usage *old_states,
+	               const reshade::api::resource_usage *new_states)
+	{
+		GetResourceTracker().RecordBarrier(cmd, count, resources, old_states, new_states);
 	}
 
 	void OnPresent(reshade::api::swapchain *swapchain)
