@@ -37,6 +37,8 @@ namespace ngx_capture
 		uint32_t consecutive_present_count = 0;
 		bool reported_render_target_candidate = false;
 		bool reported_depth_stencil_candidate = false;
+		bool seen_shader_read_after_write = false;
+		uint64_t shader_read_after_write_count = 0;
 	};
 
 	struct CommandTargets
@@ -73,6 +75,10 @@ namespace ngx_capture
 		void BindTargets(reshade::api::command_list *cmd, uint32_t count,
 		                 const reshade::api::resource_view *rtvs, reshade::api::resource_view dsv);
 		void RecordDraw(reshade::api::command_list *cmd);
+		void RecordBarrier(reshade::api::command_list *cmd, uint32_t count,
+		                   const reshade::api::resource *resources,
+		                   const reshade::api::resource_usage *old_states,
+		                   const reshade::api::resource_usage *new_states);
 		void Present(reshade::api::swapchain *swapchain);
 		void ResetCommandList(reshade::api::command_list *cmd);
 		void DestroyDevice(reshade::api::device *device);
@@ -88,6 +94,7 @@ namespace ngx_capture
 		std::unordered_map<uint64_t, CommandTargets> command_targets_;
 		std::unordered_map<uint64_t, reshade::api::device *> command_owners_;
 		std::unordered_map<reshade::api::device *, std::unordered_map<uint64_t, uint64_t>> pending_frame_draws_;
+		std::unordered_map<reshade::api::device *, std::unordered_set<uint64_t>> pending_frame_shader_reads_;
 		std::unordered_map<reshade::api::device *, uint64_t> frame_counters_;
 	};
 
@@ -104,6 +111,10 @@ namespace ngx_capture
 	bool OnDraw(reshade::api::command_list *cmd, uint32_t vertices, uint32_t instances, uint32_t first_vertex, uint32_t first_instance);
 	bool OnDrawIndexed(reshade::api::command_list *cmd, uint32_t indices, uint32_t instances, uint32_t first_index, int32_t vertex_offset, uint32_t first_instance);
 	bool OnDrawIndirect(reshade::api::command_list *cmd, reshade::api::indirect_command type, reshade::api::resource argument_buffer, uint64_t offset, uint32_t draw_count, uint32_t stride);
+	void OnBarrier(reshade::api::command_list *cmd, uint32_t count,
+	               const reshade::api::resource *resources,
+	               const reshade::api::resource_usage *old_states,
+	               const reshade::api::resource_usage *new_states);
 	void OnPresent(reshade::api::swapchain *swapchain);
 	void OnResetCommandList(reshade::api::command_list *cmd);
 	void OnDestroyDevice(reshade::api::device *device);
