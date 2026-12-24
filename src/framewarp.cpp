@@ -8080,6 +8080,8 @@ static ComPtr<ID3D12Resource> g_capture_output;
 static ComPtr<ID3D12Resource> g_capture_matrix_buffer;
 static float *g_capture_matrix_map = nullptr;
 static bool g_capture_ngx_probe_done = false;
+		g_capture_ngx_probe_last_attempt_ms = 0;
+static uint64_t g_capture_ngx_probe_last_attempt_ms = 0;
 static uint64_t g_capture_sent = 0;
 static uint64_t g_capture_signature = 0;
 static bool g_capture_failed = false;
@@ -9868,6 +9870,14 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	if (g_capture_fence->GetCompletedValue() < g_capture_sent)
 		return;
 	const bool dump_this_frame = dump_marker && !g_capture_dump_done;
+	if (g_capture_ngx_probe_done && !dump_this_frame)
+	{
+		capture_trace("SKIP", "offscreen-ngx-probe-already-accepted");
+		return;
+	}
+	if (!dump_this_frame && g_capture_ngx_probe_last_attempt_ms != 0 && now >= g_capture_ngx_probe_last_attempt_ms &&
+		now - g_capture_ngx_probe_last_attempt_ms < 1000)
+		return; // Retry a rejected off-screen probe at most once per second.
 
 	ID3D12Resource *colour_source = pair.colour_resource.Get();
 	ID3D12Resource *depth_source = pair.depth_resource.Get();
@@ -9878,8 +9888,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		depth_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
 		colour_desc.SampleDesc.Count != 1 || depth_desc.SampleDesc.Count != 1 ||
 		colour_desc.DepthOrArraySize != 1 || depth_desc.DepthOrArraySize != 1 ||
-		colour_desc.MipLevels != 1 || depth_desc.MipLevels != 1 ||
-		(g_capture_colour != nullptr && !framewarp_capture::copy_desc_compatible(colour_desc, captured_colour_desc)))
+		colour_desc.MipLevels != 1 || depth_desc.MipLevels != 1)
 	{
 		capture_trace("REJECT", "colour-or-depth-resource-shape-or-copy-format-unsupported");
 		return;
@@ -9917,6 +9926,9 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 			return;
 		}
 		g_capture_colour = make_capture_texture(native_device, colour_format, colour_desc.Width, colour_desc.Height);
+		g_capture_output.Reset();
+		g_capture_ngx_probe_done = false;
+		g_capture_ngx_probe_last_attempt_ms = 0;
 		if (!g_capture_colour)
 		{
 			capture_trace("REJECT", "scene-fallback-colour-allocation-failed");
@@ -9958,6 +9970,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		g_capture_failed = true;
 		return;
 	}
+	g_capture_ngx_probe_last_attempt_ms = GetTickCount64();
 	const bool ngx_accepted = capture_ngx_camera_probe(native_device, g_capture_list.Get(), g_capture_colour.Get(),
 		g_capture_depth.Get(), pair.width, pair.height, camera, target_view, depth_inverted);
 	bool dump_colour_recorded = false, dump_depth_recorded = false, dump_output_recorded = false;
