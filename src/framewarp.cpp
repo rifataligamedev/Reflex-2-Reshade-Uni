@@ -8390,7 +8390,8 @@ namespace ngx_capture
 			{
 				if (colour.depth_stencil || colour.resource_type != static_cast<uint32_t>(reshade::api::resource_type::texture_2d) ||
 					colour.width == 0 || colour.height == 0 || colour.depth_or_layers != 1 ||
-					colour.mip_levels != 1 || colour.samples != 1 || colour.view_format == 0)
+					colour.mip_levels != 1 || colour.samples != 1 || colour.view_format == 0 ||
+					colour.draw_calls == 0)
 					continue;
 
 				const CameraBufferKey colour_key{ device, colour.target_handle };
@@ -8408,7 +8409,7 @@ namespace ngx_capture
 						depth.resource_type != static_cast<uint32_t>(reshade::api::resource_type::texture_2d) ||
 						depth.width != colour.width || depth.height != colour.height ||
 						depth.depth_or_layers != 1 || depth.mip_levels != 1 ||
-						depth.samples != 1 || depth.view_format == 0)
+						depth.samples != 1 || depth.view_format == 0 || depth.draw_calls == 0)
 						continue;
 
 					bool shares_view = false;
