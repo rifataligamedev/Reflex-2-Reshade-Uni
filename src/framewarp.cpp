@@ -8001,6 +8001,8 @@ static ComPtr<ID3D12GraphicsCommandList> g_capture_list;
 static ComPtr<ID3D12Fence> g_capture_fence;
 static ComPtr<ID3D12Resource> g_capture_colour;
 static ComPtr<ID3D12Resource> g_capture_depth;
+static ComPtr<ID3D12Resource> g_capture_output;
+static bool g_capture_ngx_probe_done = false;
 static uint64_t g_capture_sent = 0;
 static uint64_t g_capture_signature = 0;
 static bool g_capture_failed = false;
@@ -8271,6 +8273,8 @@ static void on_destroy_camera_device(reshade::api::device *device)
 	{
 		g_capture_colour.Reset();
 		g_capture_depth.Reset();
+		g_capture_output.Reset();
+		g_capture_ngx_probe_done = false;
 		g_capture_list.Reset();
 		g_capture_allocator.Reset();
 		g_capture_fence.Reset();
@@ -8585,7 +8589,8 @@ static bool capture_native_state(uint32_t usage, D3D12_RESOURCE_STATES &state)
 	}
 }
 
-static ComPtr<ID3D12Resource> make_capture_texture(ID3D12Device *device, DXGI_FORMAT format, uint64_t width, uint32_t height)
+static ComPtr<ID3D12Resource> make_capture_texture(ID3D12Device *device, DXGI_FORMAT format, uint64_t width, uint32_t height,
+	D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE)
 {
 	if (device == nullptr || format == DXGI_FORMAT_UNKNOWN || width == 0 || height == 0)
 		return nullptr;
@@ -8599,6 +8604,7 @@ static ComPtr<ID3D12Resource> make_capture_texture(ID3D12Device *device, DXGI_FO
 	desc.MipLevels = 1;
 	desc.Format = format;
 	desc.SampleDesc.Count = 1;
+	desc.Flags = flags;
 	ComPtr<ID3D12Resource> resource;
 	if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, nullptr,
 			IID_PPV_ARGS(&resource))))
@@ -8629,6 +8635,81 @@ static bool copy_capture_texture(ID3D12GraphicsCommandList *list, ID3D12Resource
 // Capture the selected pair on the game's own direct queue. Copies stay on
 // the GPU, source states are restored, and a fence prevents allocator or
 // destination reuse while the previous capture is still running.
+// One off-screen identity-warp probe verifies that the generic captured D3D12
+// colour/depth resources can actually be passed to NGX. It is deliberately
+// never presented: camera meaning and motion/input data are still unverified.
+static void capture_ngx_identity_probe(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	ID3D12Resource *colour, ID3D12Resource *depth, uint32_t width, uint32_t height)
+{
+	if (g_capture_ngx_probe_done || device == nullptr || list == nullptr || colour == nullptr || depth == nullptr)
+		return;
+	g_capture_ngx_probe_done = true;
+
+	const D3D12_RESOURCE_DESC colour_desc = colour->GetDesc();
+	const D3D12_RESOURCE_DESC depth_desc = depth->GetDesc();
+	if (colour_desc.Width > UINT32_MAX || colour_desc.Height > UINT32_MAX ||
+		colour_desc.Format == DXGI_FORMAT_UNKNOWN)
+		return;
+
+	D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {};
+	support.Format = colour_desc.Format;
+	if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+		(support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) == 0)
+	{
+		logf("Frame Warp: NGX capture probe skipped; captured colour format %u cannot be used as a typed UAV",
+			static_cast<unsigned>(colour_desc.Format));
+		return;
+	}
+
+	g_capture_output = make_capture_texture(device, colour_desc.Format, colour_desc.Width,
+		static_cast<uint32_t>(colour_desc.Height), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	if (!g_capture_output)
+	{
+		logf("Frame Warp: NGX capture probe skipped; could not create its off-screen output texture");
+		return;
+	}
+
+	{
+		std::lock_guard<std::mutex> lock(g_ngx_lock);
+		if (!g_warp.tried())
+			g_warp.init(device, beside(L""), beside(L"framewarp-ngx-logs"));
+		if (!g_warp.ready())
+		{
+			logf("Frame Warp: NGX capture probe unavailable (%s)", g_warp.status().c_str());
+			return;
+		}
+
+		static const float identity[16] = {
+			1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1
+		};
+		D3D12_RESOURCE_BARRIER to_output = transition(g_capture_output.Get(), REST,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		list->ResourceBarrier(1, &to_output);
+
+		WarpInputs probe = {};
+		probe.colour = colour;
+		probe.depth = depth;
+		probe.output = g_capture_output.Get();
+		probe.width = width;
+		probe.height = height;
+		probe.depthWidth = static_cast<uint32_t>(depth_desc.Width);
+		probe.depthHeight = depth_desc.Height;
+		probe.renderedWorldToView = identity;
+		probe.renderedViewToClip = identity;
+		probe.targetWorldToView = identity;
+		probe.targetViewToClip = identity;
+		const bool evaluated = g_warp.evaluate(list, probe);
+
+		D3D12_RESOURCE_BARRIER from_output = transition(g_capture_output.Get(),
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
+		list->ResourceBarrier(1, &from_output);
+		if (evaluated)
+			logf("Frame Warp: NGX accepted captured colour/depth in an off-screen identity-warp probe; output was not presented");
+		else
+			logf("Frame Warp: NGX capture probe failed (%s)", g_warp.status().c_str());
+	}
+}
+
 static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api::device *device)
 {
 	if (!g_capture_discovery || queue == nullptr || device == nullptr ||
@@ -8671,6 +8752,8 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	{
 		g_capture_colour.Reset();
 		g_capture_depth.Reset();
+		g_capture_output.Reset();
+		g_capture_ngx_probe_done = false;
 		g_capture_list.Reset();
 		g_capture_allocator.Reset();
 		g_capture_fence.Reset();
@@ -8730,6 +8813,8 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	{
 		g_capture_colour = make_capture_texture(native_device, colour_format, colour_desc.Width, colour_desc.Height);
 		g_capture_depth = make_capture_texture(native_device, depth_format, depth_desc.Width, depth_desc.Height);
+		g_capture_output.Reset();
+		g_capture_ngx_probe_done = false;
 		if (!g_capture_colour || !g_capture_depth)
 		{
 			g_capture_colour.Reset();
@@ -8741,8 +8826,14 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	if (FAILED(g_capture_allocator->Reset()) || FAILED(g_capture_list->Reset(g_capture_allocator.Get(), nullptr)))
 		return;
 	if (!copy_capture_texture(g_capture_list.Get(), colour_source, g_capture_colour.Get(), colour_state) ||
-		!copy_capture_texture(g_capture_list.Get(), depth_source, g_capture_depth.Get(), depth_state) ||
-		FAILED(g_capture_list->Close()))
+		!copy_capture_texture(g_capture_list.Get(), depth_source, g_capture_depth.Get(), depth_state))
+	{
+		g_capture_failed = true;
+		return;
+	}
+	capture_ngx_identity_probe(native_device, g_capture_list.Get(), g_capture_colour.Get(),
+		g_capture_depth.Get(), pair.width, pair.height);
+	if (FAILED(g_capture_list->Close()))
 	{
 		g_capture_failed = true;
 		return;
