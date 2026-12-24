@@ -768,7 +768,8 @@ namespace ngx_capture
 		const uint32_t output_width = output_desc.texture.width;
 		const uint32_t output_height = output_desc.texture.height;
 
-		std::lock_guard<std::mutex> lock(mutex_);
+		std::vector<TargetBufferObservation> observations;
+		std::unique_lock<std::mutex> lock(mutex_);
 		for (const auto &entry : frame_draws)
 		{
 			const auto resource = resources_.find(ResourceKey{ device, entry.first });
@@ -816,6 +817,23 @@ namespace ngx_capture
 
 			if (info.consecutive_present_count < 4)
 				continue;
+
+			auto queue_buffer_observation = [&](bool depth_stencil)
+			{
+				const auto linked = frame_target_constant_buffers.find(info.handle);
+				if (linked == frame_target_constant_buffers.end() || linked->second.empty())
+					return;
+				std::vector<std::pair<uint64_t, uint64_t>> ranked(linked->second.begin(), linked->second.end());
+				std::sort(ranked.begin(), ranked.end(),
+					[](const auto &a, const auto &b) { return a.second > b.second; });
+				if (ranked.size() > 6)
+					ranked.resize(6);
+				observations.push_back(TargetBufferObservation{ info.handle, depth_stencil, std::move(ranked) });
+			};
+			if (info.seen_as_render_target)
+				queue_buffer_observation(false);
+			if (info.seen_as_depth_stencil)
+				queue_buffer_observation(true);
 
 			if (info.seen_as_render_target && !info.reported_render_target_candidate)
 			{
@@ -880,6 +898,9 @@ namespace ngx_capture
 				}
 			}
 		}
+		lock.unlock();
+		if (!observations.empty())
+			OnSceneTargetBufferBindings(device, observations);
 	}
 
 	void ResourceTracker::ResetCommandList(reshade::api::command_list *cmd)
