@@ -6657,7 +6657,25 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 
 	ID3D12Resource *back = reinterpret_cast<ID3D12Resource *>(swapchain->get_current_back_buffer().handle);
 	ID3D12CommandQueue *native_queue = reinterpret_cast<ID3D12CommandQueue *>(queue->get_native());
-	if (back == nullptr || native_queue == nullptr || !own_objects())
+	if (back == nullptr || native_queue == nullptr)
+		return;
+
+	// Generic D3D12 games may never evaluate Streamline/DLSS, so obtain the
+	// game's native device from its present queue before creating our own GPU
+	// resources and command list. Keep the Streamline-provided device if one
+	// has already been recorded.
+	if (g_game_device == nullptr)
+	{
+		ComPtr<ID3D12Device> queue_device;
+		if (SUCCEEDED(native_queue->GetDevice(IID_PPV_ARGS(&queue_device))))
+		{
+			EnterCriticalSection(&g_lock);
+			if (g_game_device == nullptr)
+				g_game_device = queue_device;
+			LeaveCriticalSection(&g_lock);
+		}
+	}
+	if (!own_objects())
 		return;
 	if (!g_warp.tried())
 		g_warp.init(g_list_device.Get(), beside(L""), beside(L"framewarp-ngx-logs"));
