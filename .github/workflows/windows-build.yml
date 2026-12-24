@@ -23,6 +23,13 @@ jobs:
       - name: Build FrameWarp add-on
         shell: cmd
         run: call build.bat
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Test capture dump inspector
+        shell: pwsh
+        run: python tests/test_capture_dump.py
       - name: Verify NGX camera matrix math
         shell: cmd
         run: call build.bat --matrix-test
