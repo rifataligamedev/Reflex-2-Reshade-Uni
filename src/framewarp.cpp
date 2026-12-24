@@ -7980,6 +7980,7 @@ struct CameraMouseCalibration
 	bool has_previous = false;
 	float previous_view[16] = {};
 	uint64_t previous_view_updated_at_ms = 0;
+	uint64_t previous_input_sample_us = 0;
 	int64_t previous_mouse_x = 0;
 	int64_t previous_mouse_y = 0;
 	uint64_t previous_game_took = 0;
@@ -8456,6 +8457,9 @@ namespace ngx_capture
 						if (calibration.has_previous &&
 							pair.view_updated_at_ms > calibration.previous_view_updated_at_ms &&
 							pair.view_updated_at_ms - calibration.previous_view_updated_at_ms <= 250 &&
+							pair.view_input_sample_us > calibration.previous_input_sample_us &&
+							pair.view_input_sample_us - calibration.previous_input_sample_us >= 1000 &&
+							pair.view_input_sample_us - calibration.previous_input_sample_us <= 250000 &&
 							pair.view_game_took == pair.view_arrived_count &&
 							calibration.previous_game_took == calibration.previous_arrived_count &&
 							pair.view_game_took > calibration.previous_game_took)
@@ -8486,6 +8490,7 @@ namespace ngx_capture
 						}
 						memcpy(calibration.previous_view, pair.view, sizeof(calibration.previous_view));
 						calibration.previous_view_updated_at_ms = pair.view_updated_at_ms;
+						calibration.previous_input_sample_us = pair.view_input_sample_us;
 						calibration.previous_mouse_x = pair.view_mouse_x;
 						calibration.previous_mouse_y = pair.view_mouse_y;
 						calibration.previous_game_took = pair.view_game_took;
