@@ -83,6 +83,13 @@ namespace ngx_capture
 				[&](const CommandConstantBufferBinding &binding) { return binding.resource_handle == resource.handle; }),
 				command.second.end());
 		}
+		for (auto &table : descriptor_table_constant_buffers_)
+		{
+			if (table.first.device != device)
+				continue;
+			for (auto it = table.second.begin(); it != table.second.end();)
+				if (it->second == resource.handle) it = table.second.erase(it); else ++it;
+		}
 		for (auto it = views_.begin(); it != views_.end();)
 			if (it->first.device == device && it->second.resource_handle == resource.handle)
 				it = views_.erase(it);
@@ -296,6 +303,121 @@ namespace ngx_capture
 				*existing = binding;
 			else if (bindings.size() < 1024)
 				bindings.push_back(binding);
+		}
+	}
+
+
+	void ResourceTracker::UpdateConstantBufferDescriptors(reshade::api::device *device, uint32_t count,
+	                                                      const reshade::api::descriptor_table_update *updates)
+	{
+		if (device == nullptr || count == 0 || updates == nullptr)
+			return;
+		std::lock_guard<std::mutex> lock(mutex_);
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			const reshade::api::descriptor_table_update &update = updates[i];
+			if (update.table.handle == 0 || update.count == 0)
+				continue;
+			auto &slots = descriptor_table_constant_buffers_[ResourceKey{ device, update.table.handle }];
+			const bool is_constant_buffer =
+				update.type == reshade::api::descriptor_type::constant_buffer ||
+				update.type == reshade::api::descriptor_type::constant_buffer_with_dynamic_offset;
+			const auto *ranges = is_constant_buffer
+				? static_cast<const reshade::api::buffer_range *>(update.descriptors) : nullptr;
+			const uint32_t descriptor_count = update.count > 256 ? 256 : update.count;
+			for (uint32_t n = 0; n < descriptor_count; ++n)
+			{
+				const uint64_t slot = (static_cast<uint64_t>(update.binding) << 32) |
+					static_cast<uint64_t>(update.array_offset + n);
+				if (ranges != nullptr)
+					slots[slot] = ranges[n].buffer.handle;
+				else
+					slots.erase(slot);
+			}
+			if (slots.empty())
+				descriptor_table_constant_buffers_.erase(ResourceKey{ device, update.table.handle });
+		}
+	}
+
+	void ResourceTracker::CopyConstantBufferDescriptors(reshade::api::device *device, uint32_t count,
+	                                                    const reshade::api::descriptor_table_copy *copies)
+	{
+		if (device == nullptr || count == 0 || copies == nullptr)
+			return;
+		std::lock_guard<std::mutex> lock(mutex_);
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			const reshade::api::descriptor_table_copy &copy = copies[i];
+			if (copy.dest_table.handle == 0 || copy.count == 0)
+				continue;
+			const auto source = descriptor_table_constant_buffers_.find(ResourceKey{ device, copy.source_table.handle });
+			auto &destination = descriptor_table_constant_buffers_[ResourceKey{ device, copy.dest_table.handle }];
+			const uint32_t descriptor_count = copy.count > 256 ? 256 : copy.count;
+			for (uint32_t n = 0; n < descriptor_count; ++n)
+			{
+				const uint64_t source_slot = (static_cast<uint64_t>(copy.source_binding) << 32) |
+					static_cast<uint64_t>(copy.source_array_offset + n);
+				const uint64_t destination_slot = (static_cast<uint64_t>(copy.dest_binding) << 32) |
+					static_cast<uint64_t>(copy.dest_array_offset + n);
+				if (source != descriptor_table_constant_buffers_.end())
+				{
+					const auto value = source->second.find(source_slot);
+					if (value != source->second.end())
+					{
+						destination[destination_slot] = value->second;
+						continue;
+					}
+				}
+				destination.erase(destination_slot);
+			}
+			if (destination.empty())
+				descriptor_table_constant_buffers_.erase(ResourceKey{ device, copy.dest_table.handle });
+		}
+	}
+
+	void ResourceTracker::BindDescriptorTables(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
+	                                           reshade::api::pipeline_layout layout, uint32_t first, uint32_t count,
+	                                           const reshade::api::descriptor_table *tables)
+	{
+		if (cmd == nullptr || tables == nullptr || count == 0 ||
+			(static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::shader_stage::all_graphics)) == 0)
+			return;
+		reshade::api::device *device = cmd->get_device();
+		if (device == nullptr)
+			return;
+		const uint64_t command_key = reinterpret_cast<uint64_t>(cmd);
+		std::lock_guard<std::mutex> lock(mutex_);
+		command_owners_[command_key] = device;
+		auto &bindings = command_constant_buffers_[command_key];
+		const uint32_t table_count = count > 64 ? 64 : count;
+		for (uint32_t i = 0; i < table_count; ++i)
+		{
+			const uint32_t layout_param = first + i;
+			bindings.erase(std::remove_if(bindings.begin(), bindings.end(),
+				[&](const CommandConstantBufferBinding &binding)
+				{
+					return binding.stages == static_cast<uint32_t>(stages) &&
+						binding.layout == layout.handle && binding.layout_param == layout_param;
+				}), bindings.end());
+
+			if (tables[i].handle == 0)
+				continue;
+			const auto table = descriptor_table_constant_buffers_.find(ResourceKey{ device, tables[i].handle });
+			if (table == descriptor_table_constant_buffers_.end())
+				continue;
+			for (const auto &slot : table->second)
+			{
+				if (bindings.size() >= 1024)
+					break;
+				CommandConstantBufferBinding binding = {};
+				binding.stages = static_cast<uint32_t>(stages);
+				binding.layout = layout.handle;
+				binding.layout_param = layout_param;
+				binding.binding = static_cast<uint32_t>(slot.first >> 32);
+				binding.array_offset = static_cast<uint32_t>(slot.first);
+				binding.resource_handle = slot.second;
+				bindings.push_back(binding);
+			}
 		}
 	}
 
@@ -619,6 +741,8 @@ namespace ngx_capture
 		}
 		for (auto it = views_.begin(); it != views_.end();)
 			if (it->first.device == device) it = views_.erase(it); else ++it;
+		for (auto it = descriptor_table_constant_buffers_.begin(); it != descriptor_table_constant_buffers_.end();)
+			if (it->first.device == device) it = descriptor_table_constant_buffers_.erase(it); else ++it;
 		pending_frame_draws_.erase(device);
 		pending_frame_target_constant_buffers_.erase(device);
 		frame_counters_.erase(device);
@@ -691,6 +815,27 @@ namespace ngx_capture
 	                      const reshade::api::descriptor_table_update &update)
 	{
 		GetResourceTracker().BindConstantBuffers(cmd, stages, layout, layout_param, update);
+	}
+
+	bool OnUpdateDescriptorTables(reshade::api::device *device, uint32_t count,
+	                              const reshade::api::descriptor_table_update *updates)
+	{
+		GetResourceTracker().UpdateConstantBufferDescriptors(device, count, updates);
+		return false;
+	}
+
+	bool OnCopyDescriptorTables(reshade::api::device *device, uint32_t count,
+	                            const reshade::api::descriptor_table_copy *copies)
+	{
+		GetResourceTracker().CopyConstantBufferDescriptors(device, count, copies);
+		return false;
+	}
+
+	void OnBindDescriptorTables(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
+	                            reshade::api::pipeline_layout layout, uint32_t first, uint32_t count,
+	                            const reshade::api::descriptor_table *tables)
+	{
+		GetResourceTracker().BindDescriptorTables(cmd, stages, layout, first, count, tables);
 	}
 
 	void OnBarrier(reshade::api::command_list *cmd, uint32_t count,
