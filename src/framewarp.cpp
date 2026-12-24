@@ -8485,10 +8485,15 @@ static void on_destroy_camera_buffer(reshade::api::device *device, reshade::api:
 	g_camera_mouse_calibration.erase(key);
 	g_scene_target_pairs.erase(key);
 	for (auto it = g_scene_target_pairs.begin(); it != g_scene_target_pairs.end();)
+	{
 		if (it->first.device == device && it->second.depth_handle == resource.handle)
+		{
+			g_camera_mouse_calibration.erase(CameraBufferKey{ device, it->second.colour_handle });
 			it = g_scene_target_pairs.erase(it);
+		}
 		else
 			++it;
+	}
 }
 
 static void on_destroy_camera_device(reshade::api::device *device)
