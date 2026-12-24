@@ -1060,8 +1060,8 @@ namespace ngx_capture
 				const auto submitted = submitted_resource_states.find(info.handle);
 				if (submitted != submitted_resource_states.end())
 				{
-					observation.queue_state_known = true;
 					observation.queue_state = submitted->second;
+					observation.queue_state_known = submitted->second != kUnknownResourceUsage;
 				}
 				observation.buffers = std::move(ranked);
 				observations.push_back(std::move(observation));
