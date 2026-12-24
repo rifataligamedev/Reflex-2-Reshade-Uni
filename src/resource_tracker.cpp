@@ -149,7 +149,6 @@ namespace ngx_capture
 		const auto found = views_.find(key);
 		if (found == views_.end())
 			return;
-		const uint64_t resource_handle = found->second.resource_handle;
 		views_.erase(found);
 		for (auto &command : command_shader_resources_)
 		{
@@ -158,7 +157,7 @@ namespace ngx_capture
 				command.second.erase(std::remove_if(command.second.begin(), command.second.end(),
 					[&](const CommandShaderResourceBinding &binding)
 					{
-						return binding.view_handle == view.handle || binding.resource_handle == resource_handle;
+						return binding.view_handle == view.handle;
 					}), command.second.end());
 		}
 		for (auto &entry : command_targets_)
