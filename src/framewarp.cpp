@@ -8591,6 +8591,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	g_capture_discovery = GetFileAttributesW(beside(L"framewarp-capture-discovery.on").c_str()) != INVALID_FILE_ATTRIBUTES;
 	if (g_capture_discovery)
 	{
+		// D3D12/Vulkan barrier events reveal when a scene-sized target becomes
+		// shader-readable after rendering. D3D11 does not expose this signal.
+		reshade::register_event<reshade::addon_event::barrier>(ngx_capture::OnBarrier);
 		reshade::register_event<reshade::addon_event::draw>(ngx_capture::OnDraw);
 		reshade::register_event<reshade::addon_event::draw_indexed>(ngx_capture::OnDrawIndexed);
 		reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(ngx_capture::OnDrawIndirect);
