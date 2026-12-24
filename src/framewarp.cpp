@@ -9839,7 +9839,7 @@ static void capture_ui_layer_discovery(reshade::api::command_queue *queue, resha
 			 ui_desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && ui_desc.Format != DXGI_FORMAT_R16G16B16A16_TYPELESS))
 			continue;
 		D3D12_FEATURE_DATA_FORMAT_SUPPORT ui_format_support = {};
-		ui_format_support.Format = ui_desc.Format;
+		ui_format_support.Format = readable(ui_desc.Format);
 		if (FAILED(native_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &ui_format_support, sizeof(ui_format_support))) ||
 			(ui_format_support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) == 0)
 			continue;
@@ -9848,7 +9848,10 @@ static void capture_ui_layer_discovery(reshade::api::command_queue *queue, resha
 			continue;
 		const uint32_t shader_read = static_cast<uint32_t>(reshade::api::resource_usage::shader_resource);
 		const uint32_t output_usage = static_cast<uint32_t>(reshade::api::resource_usage::render_target) |
-			static_cast<uint32_t>(reshade::api::resource_usage::depth_stencil_write);
+			static_cast<uint32_t>(reshade::api::resource_usage::depth_stencil) |
+			static_cast<uint32_t>(reshade::api::resource_usage::depth_stencil_write) |
+			static_cast<uint32_t>(reshade::api::resource_usage::depth_stencil_read) |
+			static_cast<uint32_t>(reshade::api::resource_usage::unordered_access);
 		if ((usage & shader_read) == 0 || (usage & output_usage) != 0)
 			continue;
 		char detail[192] = {};
