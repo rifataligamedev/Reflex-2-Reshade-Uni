@@ -55,6 +55,7 @@ A submitted capture is not necessarily a successful NGX evaluation. An NGX evalu
 
 - D3D12 only; the game queue must be a direct queue.
 - Colour/depth formats, dimensions, resource states and freshness are deliberately checked strictly. Unsupported or ambiguous candidates are skipped.
+- The selected scene target must match the current swapchain backbuffer dimensions. Lower-resolution internal render targets are rejected rather than passed to NGX as if they were present-sized images.
 - HUD detection currently recognises a limited alpha-blend pattern and requires a known depth-disabled pipeline state. Games with different HUD composition may not be detected.
 - The camera matrix pairing and mouse calibration are generic heuristics. They still need validation against real game captures.
 - Enhanced-barrier state tracking and broad multi-queue synchronization are not complete.
