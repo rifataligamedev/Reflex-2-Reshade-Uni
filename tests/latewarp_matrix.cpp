@@ -32,6 +32,63 @@ static void assert_identity(const float *m)
 			assert(std::fabs(m[row * 4 + col] - (row == col ? 1.0f : 0.0f)) < 1.0e-4f);
 }
 
+static void transform_point(const float *m, const float in[4], float out[4])
+{
+	for (int col = 0; col < 4; ++col)
+	{
+		out[col] = 0.0f;
+		for (int row = 0; row < 4; ++row)
+			out[col] += in[row] * m[row * 4 + col];
+	}
+}
+
+static void make_perspective(float m[16], float x_scale, float y_scale, float near_z, float far_z)
+{
+	for (int i = 0; i < 16; ++i)
+		m[i] = 0.0f;
+	m[0] = x_scale;
+	m[5] = y_scale;
+	m[10] = far_z / (far_z - near_z);
+	m[11] = 1.0f;
+	m[14] = -near_z * far_z / (far_z - near_z);
+}
+
+static void assert_image_projection_consistency(const float *target_view, const float *target_projection,
+	const float *rendered_view, const float *rendered_projection)
+{
+	float buffer[32] = {};
+	Latewarp::buildMatrixBuffer(buffer, target_view, target_projection, rendered_view, rendered_projection);
+	float target_vp[16] = {}, rendered_vp[16] = {};
+	multiply(target_view, target_projection, target_vp);
+	multiply(rendered_view, rendered_projection, rendered_vp);
+
+	// A world point projected by the target camera, then mapped through M,
+	// must land at the same clip-space position as direct rendered-camera projection.
+	const float points[][4] = {
+		{ -1.25f, 0.5f, 4.0f, 1.0f }, { 0.0f, 0.0f, 7.0f, 1.0f },
+		{ 2.0f, -0.75f, 12.0f, 1.0f }, { 0.4f, 1.1f, 20.0f, 1.0f }
+	};
+	for (const auto &point : points)
+	{
+		float target_clip[4] = {}, mapped_clip[4] = {}, rendered_clip[4] = {};
+		transform_point(target_vp, point, target_clip);
+		transform_point(buffer, target_clip, mapped_clip);
+		transform_point(rendered_vp, point, rendered_clip);
+		for (int i = 0; i < 4; ++i)
+			assert(std::fabs(mapped_clip[i] - rendered_clip[i]) < 2.0e-4f);
+		assert(std::fabs(mapped_clip[3]) > 1.0e-5f);
+		assert(std::fabs(rendered_clip[3]) > 1.0e-5f);
+		assert(std::fabs(mapped_clip[0] / mapped_clip[3] - rendered_clip[0] / rendered_clip[3]) < 2.0e-4f);
+		assert(std::fabs(mapped_clip[1] / mapped_clip[3] - rendered_clip[1] / rendered_clip[3]) < 2.0e-4f);
+		assert(std::fabs(mapped_clip[2] / mapped_clip[3] - rendered_clip[2] / rendered_clip[3]) < 2.0e-4f);
+
+		float restored_clip[4] = {};
+		transform_point(buffer + 16, mapped_clip, restored_clip);
+		for (int i = 0; i < 4; ++i)
+			assert(std::fabs(restored_clip[i] - target_clip[i]) < 2.0e-4f);
+	}
+}
+
 int main()
 {
 	float identity_matrix[16] = {};
@@ -70,6 +127,22 @@ int main()
 	multiply(buffer, buffer + 16, product);
 	assert_identity(product);
 
-	puts("PASS NGX camera matrix buffer: identity, row-vector translation, and inverse consistency");
+	float target_view[16] = {}, rendered_view[16] = {};
+	identity(target_view);
+	identity(rendered_view);
+	target_view[12] = -0.35f;
+	target_view[13] = 0.12f;
+	rendered_view[12] = 0.2f;
+	rendered_view[13] = -0.08f;
+	float target_projection[16] = {}, rendered_projection[16] = {};
+	make_perspective(target_projection, 1.25f, 1.7f, 0.1f, 100.0f);
+	make_perspective(rendered_projection, 1.25f, 1.7f, 0.1f, 100.0f);
+	assert_image_projection_consistency(target_view, target_projection, rendered_view, rendered_projection);
+
+	// Different focal scales must also preserve the point mapping.
+	make_perspective(rendered_projection, 1.1f, 1.55f, 0.1f, 100.0f);
+	assert_image_projection_consistency(target_view, target_projection, rendered_view, rendered_projection);
+
+	puts("PASS NGX camera matrices: identity, translation, inverse, and synthetic clip/image reprojection");
 	return 0;
 }
