@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
 
 namespace {
 // NVIDIA's public sample application id; NGX accepts it for local development.
@@ -46,6 +48,51 @@ bool Latewarp::init(ID3D12Device* device, const std::wstring& featureDir, const 
     common.PathListInfo.Path = paths;
     common.PathListInfo.Length = 1;
     common.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
+
+    // Check Feature 15 against the physical adapter before initializing NGX or attempting creation.
+    // NVIDIA documents that GetFeatureRequirements does not require NGX_Init first.
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+        status_ = "could not create DXGI factory for NGX feature check";
+        logf("Frame Warp: %s", status_.c_str());
+        return false;
+    }
+    const LUID deviceLuid = device->GetAdapterLuid();
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    for (UINT index = 0; factory->EnumAdapters1(index, &adapter) == S_OK; ++index) {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
+            desc.AdapterLuid.HighPart == deviceLuid.HighPart && desc.AdapterLuid.LowPart == deviceLuid.LowPart)
+            break;
+        adapter.Reset();
+    }
+    if (!adapter) {
+        status_ = "could not identify the D3D12 adapter for NGX feature check";
+        logf("Frame Warp: %s", status_.c_str());
+        return false;
+    }
+
+    NVSDK_NGX_FeatureDiscoveryInfo discovery{};
+    discovery.SDKVersion = NVSDK_NGX_Version_API;
+    discovery.FeatureID = kLatewarpFeature;
+    discovery.Identifier.IdentifierType = NVSDK_NGX_Application_Identifier_Type_Application_Id;
+    discovery.Identifier.v.ApplicationId = kAppId;
+    discovery.ApplicationDataPath = logDir.c_str();
+    discovery.FeatureInfo = &common;
+    NVSDK_NGX_FeatureRequirement requirements{};
+    if (!check(NVSDK_NGX_D3D12_GetFeatureRequirements(adapter.Get(), &discovery, &requirements),
+        "Feature 15 requirements"))
+        return false;
+    if (requirements.FeatureSupported != NVSDK_NGX_FeatureSupportResult_Supported) {
+        char buf[240];
+        snprintf(buf, sizeof(buf), "Frame Warp is unsupported on this adapter (flags 0x%X, minimum architecture 0x%X, OS %.80s)",
+            static_cast<unsigned>(requirements.FeatureSupported), requirements.MinHWArchitecture, requirements.MinOSVersion);
+        status_ = buf;
+        logf("Frame Warp: %s", status_.c_str());
+        return false;
+    }
+    logf("Frame Warp: Feature 15 requirements passed (minimum architecture 0x%X, OS %.80s)",
+        requirements.MinHWArchitecture, requirements.MinOSVersion);
 
     // (The game's own Streamline has initialised NGX for this device already; this is a second user of it.
     // It is never shut down from here: that could take the game's features with it.)
