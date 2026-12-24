@@ -127,9 +127,10 @@ namespace ngx_capture
 
 		char message[256] = {};
 		snprintf(message, sizeof(message),
-			"Frame Warp: capture tracker found %s resource 0x%llX (%ux%u, format %u, samples %u)",
+			"Frame Warp: capture tracker found %s resource 0x%llX (%ux%u, resource format %u, view format %u, samples %u)",
 			depth_stencil ? "depth/stencil" : "render-target",
-			static_cast<unsigned long long>(info.handle), info.width, info.height, info.format, info.samples);
+			static_cast<unsigned long long>(info.handle), info.width, info.height, info.format,
+			depth_stencil ? info.depth_stencil_view_format : info.render_target_view_format, info.samples);
 		reshade::log::message(reshade::log::level::info, message);
 	}
 
@@ -252,9 +253,10 @@ namespace ngx_capture
 			info.seen_in_draw = true;
 			char message[256] = {};
 			snprintf(message, sizeof(message),
-				"Frame Warp: capture tracker saw a draw using %s 0x%llX (%ux%u, format %u, samples %u)",
+				"Frame Warp: capture tracker saw a draw using %s 0x%llX (%ux%u, resource format %u, view format %u, samples %u)",
 				info.is_depth_stencil ? "depth target" : "colour target",
-				static_cast<unsigned long long>(info.handle), info.width, info.height, info.format, info.samples);
+				static_cast<unsigned long long>(info.handle), info.width, info.height, info.format,
+				info.is_depth_stencil ? info.depth_stencil_view_format : info.render_target_view_format, info.samples);
 			reshade::log::message(reshade::log::level::info, message);
 		};
 
@@ -404,8 +406,9 @@ namespace ngx_capture
 				info.reported_render_target_candidate = true;
 				char message[320] = {};
 				snprintf(message, sizeof(message),
-					"Frame Warp: persistent colour-target candidate 0x%llX (%ux%u, format %u, samples %u, %llu draws/present); scene use is not yet verified",
-					static_cast<unsigned long long>(info.handle), info.width, info.height, info.format, info.samples,
+					"Frame Warp: persistent colour-target candidate 0x%llX (%ux%u, resource format %u, view format %u, samples %u, %llu draws/present); scene use is not yet verified",
+					static_cast<unsigned long long>(info.handle), info.width, info.height, info.format,
+					info.render_target_view_format, info.samples,
 					static_cast<unsigned long long>(info.last_frame_draw_calls));
 				reshade::log::message(reshade::log::level::info, message);
 			}
@@ -414,8 +417,9 @@ namespace ngx_capture
 				info.reported_depth_stencil_candidate = true;
 				char message[320] = {};
 				snprintf(message, sizeof(message),
-					"Frame Warp: persistent depth-target candidate 0x%llX (%ux%u, format %u, samples %u, %llu draws/present); scene depth is not yet verified",
-					static_cast<unsigned long long>(info.handle), info.width, info.height, info.format, info.samples,
+					"Frame Warp: persistent depth-target candidate 0x%llX (%ux%u, resource format %u, view format %u, samples %u, %llu draws/present); scene depth is not yet verified",
+					static_cast<unsigned long long>(info.handle), info.width, info.height, info.format,
+					info.depth_stencil_view_format, info.samples,
 					static_cast<unsigned long long>(info.last_frame_draw_calls));
 				reshade::log::message(reshade::log::level::info, message);
 			}
