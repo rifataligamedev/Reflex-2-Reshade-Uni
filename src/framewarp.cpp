@@ -7948,6 +7948,11 @@ struct CameraMatrixCandidate
 	uint64_t projection_offset = 0;
 	uint64_t view_updated_at_ms = 0;
 	uint64_t projection_updated_at_ms = 0;
+	int64_t view_mouse_x = 0;
+	int64_t view_mouse_y = 0;
+	uint64_t view_game_took = 0;
+	uint64_t view_arrived_count = 0;
+	uint64_t view_input_sample_us = 0;
 };
 struct CameraTargetMatrixPair
 {
@@ -7964,6 +7969,11 @@ struct CameraTargetMatrixPair
 	uint64_t view_updated_at_ms = 0;
 	uint64_t projection_updated_at_ms = 0;
 	uint64_t observed_at_ms = 0;
+	int64_t view_mouse_x = 0;
+	int64_t view_mouse_y = 0;
+	uint64_t view_game_took = 0;
+	uint64_t view_arrived_count = 0;
+	uint64_t view_input_sample_us = 0;
 };
 struct SceneTargetPairCandidate
 {
@@ -8141,6 +8151,14 @@ static void scan_camera_matrix_data(const void *values, uint64_t byte_size,
 			candidate.view_transposed = view_transposed;
 			candidate.view_offset = source_byte_offset + static_cast<uint64_t>(view_offset) * sizeof(float);
 			candidate.view_updated_at_ms = GetTickCount64();
+			// Snapshot input at the moment this view matrix is observed. The
+			// counters distinguish reports already consumed by the game from
+			// newer reports still waiting in the Raw Input hand-off queue.
+			candidate.view_mouse_x = g_mouse_x.load(std::memory_order_acquire);
+			candidate.view_mouse_y = g_mouse_y.load(std::memory_order_acquire);
+			candidate.view_game_took = g_game_took.load(std::memory_order_acquire);
+			candidate.view_arrived_count = g_arrived_count.load(std::memory_order_acquire);
+			candidate.view_input_sample_us = now_us();
 		}
 		if (projection_offset >= 0)
 		{
@@ -8353,6 +8371,11 @@ namespace ngx_capture
 							pair.view_buffer = buffer.first;
 							pair.view_offset = matrix.view_offset;
 							pair.view_updated_at_ms = matrix.view_updated_at_ms;
+							pair.view_mouse_x = matrix.view_mouse_x;
+							pair.view_mouse_y = matrix.view_mouse_y;
+							pair.view_game_took = matrix.view_game_took;
+							pair.view_arrived_count = matrix.view_arrived_count;
+							pair.view_input_sample_us = matrix.view_input_sample_us;
 						}
 						if (matrix.has_projection && now >= matrix.projection_updated_at_ms &&
 							now - matrix.projection_updated_at_ms <= 10000 &&
@@ -8388,11 +8411,17 @@ namespace ngx_capture
 						if (g_camera_pair_correlations.insert(signature).second)
 						{
 							char message[400] = {};
+							const uint64_t took_now = g_game_took.load(std::memory_order_acquire);
+							const uint64_t consumed_since_view = took_now >= pair.view_game_took ? took_now - pair.view_game_took : 0;
 							snprintf(message, sizeof(message),
-								"Frame Warp: paired normalized view/projection candidates for colour target 0x%llX (view CB 0x%llX, projection CB 0x%llX); view refreshed within 250 ms, projection within 10 s; camera semantics remain unverified",
+								"Frame Warp: paired normalized camera matrices for colour target 0x%llX (view CB 0x%llX, projection CB 0x%llX); input snapshot mouse %lld/%lld, game had consumed report %llu of %llu; %llu more reports consumed by pairing; camera semantics unverified",
 								static_cast<unsigned long long>(observation.target_handle),
 								static_cast<unsigned long long>(pair.view_buffer),
-								static_cast<unsigned long long>(pair.projection_buffer));
+								static_cast<unsigned long long>(pair.projection_buffer),
+								static_cast<long long>(pair.view_mouse_x), static_cast<long long>(pair.view_mouse_y),
+								static_cast<unsigned long long>(pair.view_game_took),
+								static_cast<unsigned long long>(pair.view_arrived_count),
+								static_cast<unsigned long long>(consumed_since_view));
 							messages.emplace_back(message);
 						}
 					}
