@@ -8033,6 +8033,9 @@ static ComPtr<ID3D12Fence> g_capture_fence;
 static ComPtr<ID3D12Resource> g_capture_colour;
 static ComPtr<ID3D12Resource> g_capture_depth;
 static ComPtr<ID3D12Resource> g_capture_output;
+// Persistent upload buffer for NGX's GPU-read Latewarp.MatrixBuffer path.
+static ComPtr<ID3D12Resource> g_capture_matrix_buffer;
+static float *g_capture_matrix_map = nullptr;
 static bool g_capture_ngx_probe_done = false;
 static uint64_t g_capture_sent = 0;
 static uint64_t g_capture_signature = 0;
@@ -8396,6 +8399,10 @@ static void on_destroy_camera_device(reshade::api::device *device)
 		g_capture_colour.Reset();
 		g_capture_depth.Reset();
 		g_capture_output.Reset();
+		if (g_capture_matrix_buffer != nullptr)
+			g_capture_matrix_buffer->Unmap(0, nullptr);
+		g_capture_matrix_buffer.Reset();
+		g_capture_matrix_map = nullptr;
 		g_capture_ngx_probe_done = false;
 		g_capture_list.Reset();
 		g_capture_allocator.Reset();
@@ -8878,6 +8885,33 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 			D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 		list->ResourceBarrier(1, &to_output);
 
+		// The MIT-licensed reflex2-warp-lab confirms that NGX can read its
+		// 128-byte Latewarp.MatrixBuffer at GPU execution time. Keep this
+		// upload resource alive beyond command submission; the probe runs once
+		// per device, so no in-flight rewrite or extra fence is needed here.
+		if (g_capture_matrix_buffer == nullptr)
+		{
+			D3D12_HEAP_PROPERTIES heap = {};
+			heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+			D3D12_RESOURCE_DESC desc = {};
+			desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			desc.Width = 256;
+			desc.Height = 1;
+			desc.DepthOrArraySize = 1;
+			desc.MipLevels = 1;
+			desc.SampleDesc.Count = 1;
+			desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			if (SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&g_capture_matrix_buffer))))
+			{
+				void *mapped = nullptr;
+				const D3D12_RANGE no_read = { 0, 0 };
+				if (SUCCEEDED(g_capture_matrix_buffer->Map(0, &no_read, &mapped)))
+					g_capture_matrix_map = static_cast<float *>(mapped);
+				else
+					g_capture_matrix_buffer.Reset();
+			}
+		}
 		WarpInputs probe = {};
 		probe.colour = colour;
 		probe.depth = depth;
@@ -8893,6 +8927,12 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 		probe.renderedViewToClip = camera.projection;
 		probe.targetWorldToView = camera.view;
 		probe.targetViewToClip = camera.projection;
+		if (g_capture_matrix_map != nullptr)
+		{
+			Latewarp::buildMatrixBuffer(g_capture_matrix_map, camera.view, camera.projection,
+				camera.view, camera.projection);
+			probe.matrixBuffer = g_capture_matrix_buffer.Get();
+		}
 		const bool evaluated = g_warp.evaluate(list, probe);
 
 		D3D12_RESOURCE_BARRIER from_output = transition(g_capture_output.Get(),
