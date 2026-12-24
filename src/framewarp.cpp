@@ -8434,8 +8434,12 @@ namespace ngx_capture
 					if (candidate == g_camera_matrix_candidates.end())
 						continue;
 					const CameraMatrixCandidate &matrix = candidate->second;
+					// A view matrix is paired with the input counters sampled when it was
+					// observed. Keep that association frame-local: older matrices can
+					// otherwise be paired with a fresh render target and mislabel the
+					// mouse position as belonging to the current camera.
 					const bool view_fresh = matrix.has_view && now >= matrix.view_updated_at_ms &&
-						now - matrix.view_updated_at_ms <= 2000;
+						now - matrix.view_updated_at_ms <= 250;
 					const bool projection_fresh = matrix.has_projection && now >= matrix.projection_updated_at_ms &&
 						now - matrix.projection_updated_at_ms <= 10000;
 					if (!view_fresh && !projection_fresh)
