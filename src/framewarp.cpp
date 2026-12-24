@@ -7943,12 +7943,29 @@ struct CameraMatrixCandidate
 	float projection[16] = {};
 	uint64_t view_offset = 0;
 	uint64_t projection_offset = 0;
-	uint64_t updated_at_ms = 0;
+	uint64_t view_updated_at_ms = 0;
+	uint64_t projection_updated_at_ms = 0;
+};
+struct CameraTargetMatrixPair
+{
+	bool has_view = false;
+	bool has_projection = false;
+	bool view_transposed = false;
+	bool projection_transposed = false;
+	float view[16] = {};
+	float projection[16] = {};
+	uint64_t view_buffer = 0;
+	uint64_t projection_buffer = 0;
+	uint64_t view_offset = 0;
+	uint64_t projection_offset = 0;
+	uint64_t observed_at_ms = 0;
 };
 static std::unordered_map<CameraBufferKey, CameraMappedBuffer, CameraBufferKeyHash> g_camera_mapped_buffers;
 static std::unordered_map<CameraBufferKey, uint64_t, CameraBufferKeyHash> g_camera_buffer_scan_times;
 static std::unordered_map<CameraBufferKey, CameraMatrixCandidate, CameraBufferKeyHash> g_camera_matrix_candidates;
+static std::unordered_map<CameraBufferKey, CameraTargetMatrixPair, CameraBufferKeyHash> g_camera_target_matrix_pairs;
 static std::unordered_set<uint64_t> g_camera_target_correlations;
+static std::unordered_set<uint64_t> g_camera_pair_correlations;
 
 static bool camera_view_matrix_shape(const float *m, bool transposed)
 {
@@ -8060,6 +8077,7 @@ static void scan_camera_matrix_data(const void *values, uint64_t byte_size,
 			candidate.has_view = true;
 			candidate.view_transposed = view_transposed;
 			candidate.view_offset = source_byte_offset + static_cast<uint64_t>(view_offset) * sizeof(float);
+			candidate.view_updated_at_ms = GetTickCount64();
 		}
 		if (projection_offset >= 0)
 		{
@@ -8067,8 +8085,8 @@ static void scan_camera_matrix_data(const void *values, uint64_t byte_size,
 			candidate.has_projection = true;
 			candidate.projection_transposed = projection_transposed;
 			candidate.projection_offset = source_byte_offset + static_cast<uint64_t>(projection_offset) * sizeof(float);
+			candidate.projection_updated_at_ms = GetTickCount64();
 		}
-		candidate.updated_at_ms = GetTickCount64();
 	}
 
 	auto report = [&](int offset, uint64_t kind, bool transposed, const char *label)
@@ -8195,6 +8213,7 @@ static void on_destroy_camera_buffer(reshade::api::device *device, reshade::api:
 	g_camera_mapped_buffers.erase(key);
 	g_camera_buffer_scan_times.erase(key);
 	g_camera_matrix_candidates.erase(key);
+	g_camera_target_matrix_pairs.erase(key);
 }
 
 static void on_destroy_camera_device(reshade::api::device *device)
@@ -8208,6 +8227,8 @@ static void on_destroy_camera_device(reshade::api::device *device)
 		if (it->first.device == device) it = g_camera_buffer_scan_times.erase(it); else ++it;
 	for (auto it = g_camera_matrix_candidates.begin(); it != g_camera_matrix_candidates.end();)
 		if (it->first.device == device) it = g_camera_matrix_candidates.erase(it); else ++it;
+	for (auto it = g_camera_target_matrix_pairs.begin(); it != g_camera_target_matrix_pairs.end();)
+		if (it->first.device == device) it = g_camera_target_matrix_pairs.erase(it); else ++it;
 }
 
 
@@ -8225,6 +8246,73 @@ namespace ngx_capture
 			std::lock_guard<std::mutex> lock(g_camera_matrix_lock);
 			for (const TargetBufferObservation &observation : observations)
 			{
+				// Pair view and projection matrices even when the engine stores them
+				// in separate constant buffers. Both must be bound to this same
+				// persistent colour target and have fresh candidate data.
+				if (!observation.depth_stencil)
+				{
+					CameraTargetMatrixPair pair;
+					for (const auto &buffer : observation.buffers)
+					{
+						const auto candidate = g_camera_matrix_candidates.find(CameraBufferKey{ device, buffer.first });
+						if (candidate == g_camera_matrix_candidates.end())
+							continue;
+						const CameraMatrixCandidate &matrix = candidate->second;
+						if (!pair.has_view && matrix.has_view && now >= matrix.view_updated_at_ms &&
+							now - matrix.view_updated_at_ms <= 2000)
+						{
+							memcpy(pair.view, matrix.view, sizeof(pair.view));
+							pair.has_view = true;
+							pair.view_transposed = matrix.view_transposed;
+							pair.view_buffer = buffer.first;
+							pair.view_offset = matrix.view_offset;
+						}
+						if (!pair.has_projection && matrix.has_projection && now >= matrix.projection_updated_at_ms &&
+							now - matrix.projection_updated_at_ms <= 10000)
+						{
+							memcpy(pair.projection, matrix.projection, sizeof(pair.projection));
+							pair.has_projection = true;
+							pair.projection_transposed = matrix.projection_transposed;
+							pair.projection_buffer = buffer.first;
+							pair.projection_offset = matrix.projection_offset;
+						}
+						if (pair.has_view && pair.has_projection)
+							break;
+					}
+
+					if (pair.has_view && pair.has_projection)
+					{
+						pair.observed_at_ms = now;
+						const CameraBufferKey target_key{ device, observation.target_handle };
+						if (g_camera_target_matrix_pairs.size() >= 256 &&
+							g_camera_target_matrix_pairs.find(target_key) == g_camera_target_matrix_pairs.end())
+							g_camera_target_matrix_pairs.erase(g_camera_target_matrix_pairs.begin());
+						g_camera_target_matrix_pairs[target_key] = pair;
+
+						uint64_t signature = reinterpret_cast<uint64_t>(device);
+						signature ^= observation.target_handle + 0x9e3779b97f4a7c15ull + (signature << 6) + (signature >> 2);
+						signature ^= pair.view_buffer + 0x9e3779b97f4a7c15ull + (signature << 6) + (signature >> 2);
+						signature ^= pair.projection_buffer + 0x9e3779b97f4a7c15ull + (signature << 6) + (signature >> 2);
+						signature ^= signature >> 30; signature *= 0xbf58476d1ce4e5b9ull;
+						signature ^= signature >> 27; signature *= 0x94d049bb133111ebull;
+						signature ^= signature >> 31;
+						if (g_camera_pair_correlations.size() >= 512)
+							g_camera_pair_correlations.clear();
+						if (g_camera_pair_correlations.insert(signature).second)
+						{
+							char message[400] = {};
+							snprintf(message, sizeof(message),
+								"Frame Warp: paired view/projection candidates for colour target 0x%llX (view CB 0x%llX, projection CB 0x%llX; view %s, projection %s); values retained, but camera convention and frame timing remain unverified",
+								static_cast<unsigned long long>(observation.target_handle),
+								static_cast<unsigned long long>(pair.view_buffer),
+								static_cast<unsigned long long>(pair.projection_buffer),
+								pair.view_transposed ? "transposed" : "row-major",
+								pair.projection_transposed ? "transposed" : "row-major");
+							messages.emplace_back(message);
+						}
+					}
+				}
+
 				for (const auto &buffer : observation.buffers)
 				{
 					const CameraBufferKey key{ device, buffer.first };
@@ -8232,8 +8320,11 @@ namespace ngx_capture
 					if (candidate == g_camera_matrix_candidates.end())
 						continue;
 					const CameraMatrixCandidate &matrix = candidate->second;
-					if ((!matrix.has_view && !matrix.has_projection) ||
-						now < matrix.updated_at_ms || now - matrix.updated_at_ms > 2000)
+					const bool view_fresh = matrix.has_view && now >= matrix.view_updated_at_ms &&
+						now - matrix.view_updated_at_ms <= 2000;
+					const bool projection_fresh = matrix.has_projection && now >= matrix.projection_updated_at_ms &&
+						now - matrix.projection_updated_at_ms <= 10000;
+					if (!view_fresh && !projection_fresh)
 						continue;
 
 					uint64_t signature = reinterpret_cast<uint64_t>(device);
@@ -8254,8 +8345,8 @@ namespace ngx_capture
 						static_cast<unsigned long long>(observation.target_handle),
 						observation.depth_stencil ? "depth" : "colour",
 						static_cast<unsigned long long>(buffer.first),
-						matrix.has_view ? "" : "no ",
-						matrix.has_projection ? "" : "no ",
+						view_fresh ? "" : "no ",
+						projection_fresh ? "" : "no ",
 						static_cast<unsigned long long>(buffer.second),
 						observation.queue_state_known ? "known" : "unknown",
 						observation.queue_state);
