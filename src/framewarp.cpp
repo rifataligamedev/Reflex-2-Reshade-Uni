@@ -8062,6 +8062,8 @@ static std::atomic<uint64_t> g_capture_hudless_source{0};
 static std::atomic<uint64_t> g_capture_hudless_at_ms{0};
 static std::atomic<bool> g_capture_hudless_valid{false};
 static std::atomic<bool> g_capture_hudless_claimed{false};
+static std::atomic<uint64_t> g_capture_hudless_list{0};
+static std::atomic<uint64_t> g_capture_hudless_queue{0};
 struct CaptureHudListState { uint64_t pipeline = 0, target = 0; bool in_render_pass = false; hud_capture_pattern::State pattern{}; };
 static std::mutex g_capture_hud_lock;
 static std::unordered_map<void *, CaptureHudListState> g_capture_hud_lists;
@@ -8493,6 +8495,8 @@ static void on_destroy_camera_device(reshade::api::device *device)
 		g_capture_colour.Reset();
 		g_capture_hudless_valid.store(false, std::memory_order_release);
 		g_capture_hudless_claimed.store(false, std::memory_order_release);
+		g_capture_hudless_list.store(0, std::memory_order_release);
+		g_capture_hudless_queue.store(0, std::memory_order_release);
 		g_capture_hudless_source.store(0, std::memory_order_release);
 		g_capture_hudless_at_ms.store(0, std::memory_order_release);
 		g_capture_depth.Reset();
@@ -9143,7 +9147,7 @@ static bool capture_hudless_colour(reshade::api::command_list *list, uint64_t ta
 		return false;
 	ID3D12Device *device = reinterpret_cast<ID3D12Device *>(list->get_device()->get_native());
 	ID3D12GraphicsCommandList *native_list = reinterpret_cast<ID3D12GraphicsCommandList *>(list->get_native());
-	if (device == nullptr || native_list == nullptr) return false;
+	if (device == nullptr || native_list == nullptr || native_list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
 	if (g_capture_fence != nullptr && g_capture_fence->GetCompletedValue() < g_capture_sent) return false;
 
 	SceneTargetPairCandidate candidate = {};
@@ -9189,6 +9193,8 @@ static bool capture_hudless_colour(reshade::api::command_list *list, uint64_t ta
 		return false;
 	}
 	g_capture_hudless_source.store(target, std::memory_order_release);
+	g_capture_hudless_list.store(reinterpret_cast<uint64_t>(native_list), std::memory_order_release);
+	g_capture_hudless_queue.store(0, std::memory_order_release);
 	g_capture_hudless_at_ms.store(now, std::memory_order_release);
 	g_capture_hudless_valid.store(true, std::memory_order_release);
 	return true;
@@ -9252,6 +9258,13 @@ static bool capture_hud_draw_indirect(reshade::api::command_list *list, reshade:
 	reshade::api::resource, uint64_t, uint32_t, uint32_t)
 {
 	return capture_hud_observe_draw(list);
+}
+static void capture_hud_execute(reshade::api::command_queue *queue, reshade::api::command_list *list)
+{
+	if (queue == nullptr || list == nullptr) return;
+	if (g_capture_hudless_list.load(std::memory_order_acquire) ==
+		reinterpret_cast<uint64_t>(list->get_native()))
+		g_capture_hudless_queue.store(reinterpret_cast<uint64_t>(queue->get_native()), std::memory_order_release);
 }
 
 // Capture the selected pair on the game's own direct queue. Copies stay on
@@ -9402,6 +9415,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	}
 	if (!pair.native_resources_valid || !pair.colour_resource || !pair.depth_resource ||
 		!g_capture_hudless_valid.load(std::memory_order_acquire) ||
+		g_capture_hudless_queue.load(std::memory_order_acquire) != reinterpret_cast<uint64_t>(queue->get_native()) ||
 		g_capture_hudless_source.load(std::memory_order_acquire) != pair.colour_handle ||
 		now < g_capture_hudless_at_ms.load(std::memory_order_acquire) ||
 		now - g_capture_hudless_at_ms.load(std::memory_order_acquire) > 250 ||
@@ -10303,6 +10317,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 		reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(capture_hud_draw_indirect);
 		reshade::register_event<reshade::addon_event::reset_command_list>(capture_hud_reset);
 		reshade::register_event<reshade::addon_event::destroy_command_list>(capture_hud_reset);
+		reshade::register_event<reshade::addon_event::execute_command_list>(capture_hud_execute);
 		// D3D12/Vulkan barrier events reveal when a scene-sized target becomes
 		// shader-readable after rendering. D3D11 does not expose this signal.
 		reshade::register_event<reshade::addon_event::barrier>(ngx_capture::OnBarrier);
