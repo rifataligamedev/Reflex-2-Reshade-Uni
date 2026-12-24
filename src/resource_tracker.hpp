@@ -18,6 +18,8 @@ namespace ngx_capture
 	{
 		uint64_t handle = 0;
 		uint32_t format = 0;
+		uint32_t render_target_view_format = 0;
+		uint32_t depth_stencil_view_format = 0;
 		uint32_t width = 0;
 		uint32_t height = 0;
 		uint32_t depth_or_layers = 0;
@@ -66,11 +68,20 @@ namespace ngx_capture
 				return a ^ (b + 0x9e3779b9u + (a << 6) + (a >> 2));
 			}
 		};
+		struct ResourceViewInfo
+		{
+			uint64_t resource_handle = 0;
+			uint32_t usage = 0;
+			uint32_t format = 0;
+		};
 	public:
 		void Register(reshade::api::device *device, reshade::api::resource resource,
 		              const reshade::api::resource_desc &desc);
 		void Unregister(reshade::api::device *device, reshade::api::resource resource);
-		void RegisterView(reshade::api::device *device, reshade::api::resource resource, reshade::api::resource_view view);
+		void RegisterView(reshade::api::device *device, reshade::api::resource resource,
+		                  reshade::api::resource_usage usage_type,
+		                  const reshade::api::resource_view_desc &desc,
+		                  reshade::api::resource_view view);
 		void UnregisterView(reshade::api::device *device, reshade::api::resource_view view);
 		void BindTargets(reshade::api::command_list *cmd, uint32_t count,
 		                 const reshade::api::resource_view *rtvs, reshade::api::resource_view dsv);
@@ -90,7 +101,7 @@ namespace ngx_capture
 
 		std::mutex mutex_;
 		std::unordered_map<ResourceKey, ResourceInfo, ResourceKeyHash> resources_;
-		std::unordered_map<ResourceKey, uint64_t, ResourceKeyHash> views_;
+		std::unordered_map<ResourceKey, ResourceViewInfo, ResourceKeyHash> views_;
 		std::unordered_map<uint64_t, CommandTargets> command_targets_;
 		std::unordered_map<uint64_t, reshade::api::device *> command_owners_;
 		std::unordered_map<reshade::api::device *, std::unordered_map<uint64_t, uint64_t>> pending_frame_draws_;
