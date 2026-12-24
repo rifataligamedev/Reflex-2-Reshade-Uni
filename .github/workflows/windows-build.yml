@@ -23,3 +23,6 @@ jobs:
       - name: Build FrameWarp add-on
         shell: cmd
         run: call build.bat
+      - name: Verify NGX camera matrix math
+        shell: cmd
+        run: call build.bat --matrix-test
