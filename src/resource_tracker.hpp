@@ -104,6 +104,9 @@ namespace ngx_capture
 		std::unordered_map<ResourceKey, ResourceViewInfo, ResourceKeyHash> views_;
 		std::unordered_map<uint64_t, CommandTargets> command_targets_;
 		std::unordered_map<uint64_t, reshade::api::device *> command_owners_;
+		// Explicit resource states are command-list-local: different lists can be
+		// recorded concurrently and may describe different points in the frame.
+		std::unordered_map<uint64_t, std::unordered_map<uint64_t, uint32_t>> command_resource_states_;
 		std::unordered_map<reshade::api::device *, std::unordered_map<uint64_t, uint64_t>> pending_frame_draws_;
 		std::unordered_map<reshade::api::device *, std::unordered_set<uint64_t>> pending_frame_shader_reads_;
 		std::unordered_map<reshade::api::device *, uint64_t> frame_counters_;
