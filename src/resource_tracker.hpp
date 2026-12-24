@@ -105,7 +105,8 @@ namespace ngx_capture
 		                                   const reshade::api::descriptor_table_copy *copies);
 		void BindDescriptorTables(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
 		                          reshade::api::pipeline_layout layout, uint32_t first, uint32_t count,
-		                          const reshade::api::descriptor_table *tables);
+		                          const reshade::api::descriptor_table *tables,
+		                          uint32_t dynamic_offset_count, const uint32_t *dynamic_offsets);
 		void RecordBarrier(reshade::api::command_list *cmd, uint32_t count,
 		                   const reshade::api::resource *resources,
 		                   const reshade::api::resource_usage *old_states,
@@ -158,7 +159,8 @@ namespace ngx_capture
 	                            const reshade::api::descriptor_table_copy *copies);
 	void OnBindDescriptorTables(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
 	                            reshade::api::pipeline_layout layout, uint32_t first, uint32_t count,
-	                            const reshade::api::descriptor_table *tables);
+	                            const reshade::api::descriptor_table *tables,
+	                            uint32_t dynamic_offset_count, const uint32_t *dynamic_offsets);
 	void OnBarrier(reshade::api::command_list *cmd, uint32_t count,
 	               const reshade::api::resource *resources,
 	               const reshade::api::resource_usage *old_states,
