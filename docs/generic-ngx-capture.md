@@ -11,10 +11,10 @@ When the opt-in discovery marker is present, the add-on:
 3. Watches draw calls for a scene overwrite followed by a depth-disabled alpha HUD draw.
 4. Copies the scene colour immediately before that HUD draw, on the game's command list.
 5. Records the queue identity from ReShade's pre-submission `execute_command_list` event; the present callback consumes that association after the game's frame commands have been submitted.
-5. At present, copies the matched depth resource on a dedicated direct command list and evaluates NGX with the captured colour, depth and paired camera matrices.
-6. Uses a GPU fence to avoid reusing the capture slot while work is still in flight. It does not CPU-wait for the GPU.
-7. Serializes access to shared capture resources, but draw/present callbacks use a non-blocking lock: if another capture operation owns the resources, that frame is skipped instead of stalling the game thread.
-8. Checks texture dimensions, array/mip/sample layout and supported copy-format compatibility before issuing D3D12 copies.
+6. At present, copies the matched depth resource on a dedicated direct command list and evaluates NGX with the captured colour, depth and paired camera matrices.
+7. Uses a GPU fence to avoid reusing the capture slot while work is still in flight. It does not CPU-wait for the GPU.
+8. Serializes access to shared capture resources, but draw/present callbacks use a non-blocking lock: if another capture operation owns the resources, that frame is skipped instead of stalling the game thread.
+9. Checks texture dimensions, array/mip/sample layout and supported copy-format compatibility before issuing D3D12 copies.
 
 After the off-screen NGX probe succeeds once, repeated evaluations stop to avoid unnecessary per-frame GPU work. Failed probes retry at most once per second. A one-shot dump request forces a fresh evaluation.
 
