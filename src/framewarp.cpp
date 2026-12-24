@@ -6664,7 +6664,11 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	// game's native device from its present queue before creating our own GPU
 	// resources and command list. Keep the Streamline-provided device if one
 	// has already been recorded.
-	if (g_game_device == nullptr)
+	bool need_game_device = false;
+	EnterCriticalSection(&g_lock);
+	need_game_device = g_game_device == nullptr;
+	LeaveCriticalSection(&g_lock);
+	if (need_game_device)
 	{
 		ComPtr<ID3D12Device> queue_device;
 		if (SUCCEEDED(native_queue->GetDevice(IID_PPV_ARGS(&queue_device))))
