@@ -942,7 +942,16 @@ namespace ngx_capture
 				frame_target_constant_buffers.swap(pending_links->second);
 			const auto queue_states = queue_resource_states_.find(queue);
 			if (queue_states != queue_resource_states_.end())
-				submitted_resource_states = queue_states->second;
+			{
+				// Only copy state entries for resources touched this frame, rather
+				// than cloning the entire queue history on every present.
+				for (const auto &draw : frame_draws)
+				{
+					const auto state = queue_states->second.find(draw.first);
+					if (state != queue_states->second.end())
+						submitted_resource_states.emplace(state->first, state->second);
+				}
+			}
 			for (const auto &owner : command_owners_)
 				if (owner.second == device)
 					command_rendered_targets_[owner.first].clear();
