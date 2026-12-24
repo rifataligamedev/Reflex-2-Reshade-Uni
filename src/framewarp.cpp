@@ -8686,9 +8686,10 @@ static bool copy_capture_texture(ID3D12GraphicsCommandList *list, ID3D12Resource
 // Capture the selected pair on the game's own direct queue. Copies stay on
 // the GPU, source states are restored, and a fence prevents allocator or
 // destination reuse while the previous capture is still running.
-// One off-screen identity-warp probe verifies that the generic captured D3D12
-// colour/depth resources can actually be passed to NGX. It is deliberately
-// never presented: camera meaning and motion/input data are still unverified.
+// One off-screen camera-aligned probe verifies that captured D3D12 colour/depth
+// and the target-matched camera matrices can be passed to NGX. Rendered and target
+// cameras are identical until mouse-to-angle calibration is validated; output is
+// never presented.
 static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	ID3D12Resource *colour, ID3D12Resource *depth, uint32_t width, uint32_t height,
 	const CameraTargetMatrixPair &camera)
@@ -8757,7 +8758,7 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
 		list->ResourceBarrier(1, &from_output);
 		if (evaluated)
-			logf("Frame Warp: NGX accepted captured colour/depth in an off-screen identity-warp probe; output was not presented");
+			logf("Frame Warp: NGX accepted captured colour/depth and target-matched camera matrices in an off-screen probe; output was not presented");
 		else
 			logf("Frame Warp: NGX capture probe failed (%s)", g_warp.status().c_str());
 	}
