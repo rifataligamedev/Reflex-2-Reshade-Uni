@@ -7900,10 +7900,13 @@ static void shot_write()
 	say("Frame Warp: a picture of the screen is written next to the add-on (framewarp-shot.bmp, %ux%u)", width, height);
 }
 
+static bool g_capture_discovery = false;
 static void on_present_inner(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain);
 static void on_present(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain, const reshade::api::rect *, const reshade::api::rect *,
 	uint32_t, const reshade::api::rect *)
 {
+	if (g_capture_discovery && static_cast<HWND>(swapchain->get_hwnd()) == g_game_window.load())
+		ngx_capture::OnPresent(swapchain);
 	if (g_look_wanted && g_looking.load() == 0 && g_said_first && g_stats.warped > 20)
 		look_start(swapchain);
 	if (g_hudlook_wanted && g_hudlook.load() == 0 && g_said_hud && g_stats.warped > 20)
@@ -8585,7 +8588,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	reshade::register_event<reshade::addon_event::destroy_resource_view>(ngx_capture::OnDestroyResourceView);
 	reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(ngx_capture::OnBindRenderTargets);
 	// Draw-level attribution is opt-in because it observes every draw call.
-	if (GetFileAttributesW(beside(L"framewarp-capture-discovery.on").c_str()) != INVALID_FILE_ATTRIBUTES)
+	g_capture_discovery = GetFileAttributesW(beside(L"framewarp-capture-discovery.on").c_str()) != INVALID_FILE_ATTRIBUTES;
+	if (g_capture_discovery)
 	{
 		reshade::register_event<reshade::addon_event::draw>(ngx_capture::OnDraw);
 		reshade::register_event<reshade::addon_event::draw_indexed>(ngx_capture::OnDrawIndexed);
