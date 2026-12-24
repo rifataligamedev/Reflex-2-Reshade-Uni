@@ -9233,7 +9233,9 @@ static bool capture_hud_observe_draw(reshade::api::command_list *list)
 			g_capture_hud_lists[native].pattern.step = 3;
 		}
 	}
-	else if (action == hud_capture_pattern::Action::InvalidateCapture &&
+	// Other command lists can also write this target after the HUD copy. Their
+	// local state machine has not seen the earlier copy, so invalidate globally.
+	if ((overwrite || action == hud_capture_pattern::Action::InvalidateCapture) &&
 		g_capture_hudless_source.load(std::memory_order_acquire) == state.target)
 		g_capture_hudless_valid.store(false, std::memory_order_release);
 	return false;
