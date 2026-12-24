@@ -1,7 +1,7 @@
 #include "latewarp.h"
 #include "hud_capture_pattern.h"
 #include "camera_prediction.h"
-#include "d3d12_capture_validation.h"
+#include "d3d12_capture_validation.h"\n#include "ui_layer_candidate.h"
 #include <cassert>
 #include <cmath>
 #include <cstdarg>
@@ -168,6 +168,41 @@ static void test_camera_prediction_rotation()
 	assert(!apply_camera_rotation_delta(view, invalid_rotation, predicted));
 }
 
+static void test_ui_layer_candidate()
+{
+    ui_layer_candidate::State state{};
+    ui_layer_candidate::observe_clear(state, 100, true, true);
+    assert(state.transparent_clear && state.target == 100 && !ui_layer_candidate::is_candidate(state));
+    for (int i = 0; i < 4; ++i)
+        ui_layer_candidate::observe_draw(state, 100, true, true, false, true, true);
+    assert(ui_layer_candidate::is_candidate(state));
+
+    ui_layer_candidate::observe_clear(state, 101, false, true);
+    assert(!state.transparent_clear && !ui_layer_candidate::is_candidate(state));
+    ui_layer_candidate::observe_clear(state, 102, true, false);
+    for (int i = 0; i < 5; ++i)
+        ui_layer_candidate::observe_draw(state, 102, true, true, false, true, true);
+    assert(!ui_layer_candidate::is_candidate(state));
+
+    ui_layer_candidate::observe_clear(state, 103, true, true);
+    ui_layer_candidate::observe_draw(state, 103, true, true, false, false, true);
+    for (int i = 0; i < 5; ++i)
+        ui_layer_candidate::observe_draw(state, 103, true, true, false, true, true);
+    assert(!ui_layer_candidate::is_candidate(state));
+
+    ui_layer_candidate::observe_clear(state, 104, true, true);
+    ui_layer_candidate::observe_draw(state, 104, true, false, false, true, true);
+    for (int i = 0; i < 5; ++i)
+        ui_layer_candidate::observe_draw(state, 104, true, true, false, true, true);
+    assert(!ui_layer_candidate::is_candidate(state));
+
+    ui_layer_candidate::observe_clear(state, 105, true, true);
+    for (int i = 0; i < 4; ++i)
+        ui_layer_candidate::observe_draw(state, 105, true, true, false, true, true);
+    ui_layer_candidate::observe_draw(state, 106, true, true, false, true, true);
+    assert(!ui_layer_candidate::is_candidate(state));
+}
+
 static void test_hud_capture_pattern()
 {
     using hud_capture_pattern::Action;
@@ -191,6 +226,7 @@ static void test_hud_capture_pattern()
 int main()
 {
 	test_d3d12_capture_validation();
+	test_ui_layer_candidate();
 
 	float identity_matrix[16] = {};
 	identity(identity_matrix);

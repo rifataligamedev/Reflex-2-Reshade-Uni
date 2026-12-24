@@ -158,6 +158,8 @@ namespace ngx_capture
 		                   const reshade::api::resource_usage *old_states,
 		                   const reshade::api::resource_usage *new_states);
 		void ExecuteCommandList(reshade::api::command_queue *queue, reshade::api::command_list *cmd);
+		bool GetQueueResourceState(reshade::api::device *device, reshade::api::command_queue *queue,
+		                           uint64_t resource_handle, uint32_t &usage);
 		void ExecuteSecondaryCommandList(reshade::api::command_list *cmd, reshade::api::command_list *secondary);
 		void Present(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain);
 		void ResetCommandList(reshade::api::command_list *cmd);

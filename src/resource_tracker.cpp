@@ -904,6 +904,25 @@ namespace ngx_capture
 			submitted_states[state.first] = state.second;
 	}
 
+	bool ResourceTracker::GetQueueResourceState(reshade::api::device *device, reshade::api::command_queue *queue,
+	                                            uint64_t resource_handle, uint32_t &usage)
+	{
+		if (device == nullptr || queue == nullptr || resource_handle == 0 || queue->get_device() != device)
+			return false;
+		std::lock_guard<std::mutex> lock(mutex_);
+		const auto owner = queue_owners_.find(queue);
+		if (owner == queue_owners_.end() || owner->second != device)
+			return false;
+		const auto states = queue_resource_states_.find(queue);
+		if (states == queue_resource_states_.end())
+			return false;
+		const auto state = states->second.find(resource_handle);
+		if (state == states->second.end() || state->second == kUnknownResourceUsage)
+			return false;
+		usage = state->second;
+		return true;
+	}
+
 	void ResourceTracker::ExecuteSecondaryCommandList(reshade::api::command_list *cmd,
 	                                                   reshade::api::command_list *secondary)
 	{
