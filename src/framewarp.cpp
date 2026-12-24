@@ -7901,6 +7901,137 @@ static void shot_write()
 }
 
 static bool g_capture_discovery = false;
+
+// A camera matrix is not exposed by the ReShade API. In the opt-in discovery
+// mode, inspect explicit root-constant uploads for common view/projection
+// matrix shapes. This reports candidates only; layout and semantics still need
+// validation before these values can be passed to NGX.
+static std::mutex g_camera_matrix_lock;
+static std::unordered_set<uint64_t> g_camera_matrix_signatures;
+
+static bool camera_view_matrix_shape(const float *m, bool transposed)
+{
+	for (int i = 0; i < 16; ++i)
+		if (!std::isfinite(m[i]) || std::fabs(m[i]) > 1.0e7f)
+			return false;
+
+	for (int a = 0; a < 3; ++a)
+	{
+		double length = 0.0;
+		for (int k = 0; k < 3; ++k)
+		{
+			const float v = transposed ? m[k * 4 + a] : m[a * 4 + k];
+			length += static_cast<double>(v) * v;
+		}
+		if (length < 0.75 || length > 1.25)
+			return false;
+		for (int b = a + 1; b < 3; ++b)
+		{
+			double dot = 0.0;
+			for (int k = 0; k < 3; ++k)
+			{
+				const float va = transposed ? m[k * 4 + a] : m[a * 4 + k];
+				const float vb = transposed ? m[k * 4 + b] : m[b * 4 + k];
+				dot += static_cast<double>(va) * vb;
+			}
+			if (std::fabs(dot) > 0.12)
+				return false;
+		}
+	}
+
+	const int translation = transposed ? 12 : 3;
+	return std::fabs(m[translation]) < 0.05f &&
+		std::fabs(m[translation + 1]) < 0.05f &&
+		std::fabs(m[translation + 2]) < 0.05f &&
+		std::fabs(m[15] - 1.0f) < 0.05f;
+}
+
+static bool camera_projection_matrix_shape(const float *m, bool transposed)
+{
+	for (int i = 0; i < 16; ++i)
+		if (!std::isfinite(m[i]) || std::fabs(m[i]) > 1.0e7f)
+			return false;
+	if (std::fabs(m[0]) < 0.01f || std::fabs(m[5]) < 0.01f ||
+		std::fabs(m[0]) > 100.0f || std::fabs(m[5]) > 100.0f ||
+		std::fabs(m[15]) > 0.08f)
+		return false;
+	const float perspective = m[transposed ? 14 : 11];
+	return std::fabs(std::fabs(perspective) - 1.0f) < 0.20f;
+}
+
+static void on_push_constants(reshade::api::command_list *, reshade::api::shader_stage stages,
+	reshade::api::pipeline_layout layout, uint32_t layout_param, uint32_t first,
+	uint32_t count, const void *values)
+{
+	if (!g_capture_discovery || values == nullptr || count < 16 || count > 512 ||
+		(static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::shader_stage::all_graphics)) == 0)
+		return;
+
+	const float *data = static_cast<const float *>(values);
+	int view_offset = -1, projection_offset = -1;
+	bool view_transposed = false, projection_transposed = false;
+	for (uint32_t offset = 0; offset + 16 <= count; offset += 4)
+	{
+		if (view_offset < 0)
+		{
+			if (camera_view_matrix_shape(data + offset, false))
+			{
+				view_offset = static_cast<int>(offset);
+				view_transposed = false;
+			}
+			else if (camera_view_matrix_shape(data + offset, true))
+			{
+				view_offset = static_cast<int>(offset);
+				view_transposed = true;
+			}
+		}
+		if (projection_offset < 0)
+		{
+			if (camera_projection_matrix_shape(data + offset, false))
+			{
+				projection_offset = static_cast<int>(offset);
+				projection_transposed = false;
+			}
+			else if (camera_projection_matrix_shape(data + offset, true))
+			{
+				projection_offset = static_cast<int>(offset);
+				projection_transposed = true;
+			}
+		}
+		if (view_offset >= 0 && projection_offset >= 0)
+			break;
+	}
+
+	auto report = [&](int offset, uint64_t kind, bool transposed, const char *label)
+	{
+		if (offset < 0)
+			return;
+		uint64_t key = layout.handle ^ (static_cast<uint64_t>(layout_param) << 32) ^
+			(static_cast<uint64_t>(first + static_cast<uint32_t>(offset)) << 16) ^
+			(static_cast<uint64_t>(stages) << 1) ^ kind;
+		key ^= key >> 30; key *= 0xbf58476d1ce4e5b9ull;
+		key ^= key >> 27; key *= 0x94d049bb133111ebull;
+		key ^= key >> 31;
+		bool fresh = false;
+		{
+			std::lock_guard<std::mutex> lock(g_camera_matrix_lock);
+			if (g_camera_matrix_signatures.size() < 256)
+				fresh = g_camera_matrix_signatures.insert(key).second;
+		}
+		if (fresh)
+		{
+			char message[320] = {};
+			snprintf(message, sizeof(message),
+				"Frame Warp: possible %s matrix in graphics root constants (layout 0x%llX, parameter %u, value offset %u, %s storage); not yet validated",
+				label, static_cast<unsigned long long>(layout.handle), layout_param,
+				first + static_cast<uint32_t>(offset), transposed ? "transposed" : "row-major");
+			reshade::log::message(reshade::log::level::info, message);
+		}
+	};
+	report(view_offset, 1, view_transposed, "view");
+	report(projection_offset, 2, projection_transposed, "projection");
+}
+
 static void on_present_inner(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain);
 static void on_present(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain, const reshade::api::rect *, const reshade::api::rect *,
 	uint32_t, const reshade::api::rect *)
@@ -8595,6 +8726,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 		// shader-readable after rendering. D3D11 does not expose this signal.
 		reshade::register_event<reshade::addon_event::barrier>(ngx_capture::OnBarrier);
 		reshade::register_event<reshade::addon_event::draw>(ngx_capture::OnDraw);
+		reshade::register_event<reshade::addon_event::push_constants>(on_push_constants);
 		reshade::register_event<reshade::addon_event::draw_indexed>(ngx_capture::OnDrawIndexed);
 		reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(ngx_capture::OnDrawIndirect);
 		say("Frame Warp: opt-in capture discovery is tracking draws to bound colour/depth targets");
