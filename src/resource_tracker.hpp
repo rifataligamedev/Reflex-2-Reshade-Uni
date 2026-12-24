@@ -61,6 +61,17 @@ namespace ngx_capture
 		uint64_t resource_handle = 0;
 	};
 
+	struct CommandShaderResourceBinding
+	{
+		uint32_t stages = 0;
+		uint64_t layout = 0;
+		uint32_t layout_param = 0;
+		uint32_t binding = 0;
+		uint32_t array_offset = 0;
+		uint64_t resource_handle = 0;
+		uint64_t view_handle = 0;
+	};
+
 	class ResourceTracker
 	{
 		struct ResourceKey
@@ -99,6 +110,9 @@ namespace ngx_capture
 		void BindConstantBuffers(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
 		                         reshade::api::pipeline_layout layout, uint32_t layout_param,
 		                         const reshade::api::descriptor_table_update &update);
+		void BindShaderResources(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
+		                         reshade::api::pipeline_layout layout, uint32_t layout_param,
+		                         const reshade::api::descriptor_table_update &update);
 		void UpdateConstantBufferDescriptors(reshade::api::device *device, uint32_t count,
 		                                     const reshade::api::descriptor_table_update *updates);
 		void CopyConstantBufferDescriptors(reshade::api::device *device, uint32_t count,
@@ -130,6 +144,8 @@ namespace ngx_capture
 		// recorded concurrently and may describe different points in the frame.
 		std::unordered_map<uint64_t, std::unordered_map<uint64_t, uint32_t>> command_resource_states_;
 		std::unordered_map<uint64_t, std::vector<CommandConstantBufferBinding>> command_constant_buffers_;
+		std::unordered_map<uint64_t, std::vector<CommandShaderResourceBinding>> command_shader_resources_;
+		std::unordered_map<uint64_t, std::unordered_set<uint64_t>> command_rendered_targets_;
 		std::unordered_map<reshade::api::device *, std::unordered_map<uint64_t, uint64_t>> pending_frame_draws_;
 		std::unordered_map<reshade::api::device *,
 			std::unordered_map<uint64_t, std::unordered_map<uint64_t, uint64_t>>> pending_frame_target_constant_buffers_;
