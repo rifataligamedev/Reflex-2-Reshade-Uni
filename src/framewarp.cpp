@@ -9613,9 +9613,10 @@ static bool capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 	return evaluated;
 }
 
-static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api::device *device)
+static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api::device *device,
+	reshade::api::swapchain *swapchain)
 {
-	if (!g_capture_discovery || queue == nullptr || device == nullptr ||
+	if (!g_capture_discovery || queue == nullptr || device == nullptr || swapchain == nullptr ||
 		device->get_api() != reshade::api::device_api::d3d12)
 		return;
 	std::unique_lock<std::mutex> capture_lock(g_capture_pipeline_lock, std::try_to_lock);
@@ -9770,6 +9771,30 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	ComPtr<ID3D12Device> queue_device;
 	if (FAILED(native_queue->GetDevice(IID_PPV_ARGS(&queue_device))) || queue_device.Get() != native_device)
 		return;
+
+	// NGX output dimensions are the dimensions passed to CreateFeature and to
+	// its HudlessColor/Depth subrects. Do not feed an internal-resolution scene
+	// target to a feature instance intended to produce the present-sized image.
+	const reshade::api::resource backbuffer_handle = swapchain->get_back_buffer(swapchain->get_current_back_buffer_index());
+	ID3D12Resource *native_backbuffer = reinterpret_cast<ID3D12Resource *>(backbuffer_handle.handle);
+	if (native_backbuffer == nullptr)
+	{
+		capture_trace("REJECT", "present-backbuffer-missing");
+		return;
+	}
+	ComPtr<ID3D12Device> backbuffer_device;
+	if (FAILED(native_backbuffer->GetDevice(IID_PPV_ARGS(&backbuffer_device))) || backbuffer_device.Get() != native_device)
+	{
+		capture_trace("REJECT", "present-backbuffer-device-mismatch");
+		return;
+	}
+	const D3D12_RESOURCE_DESC backbuffer_desc = native_backbuffer->GetDesc();
+	if (backbuffer_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+		pair.width != backbuffer_desc.Width || pair.height != backbuffer_desc.Height)
+	{
+		capture_trace("REJECT", "scene-target-resolution-does-not-match-present-backbuffer");
+		return;
+	}
 
 	if (g_capture_device.Get() != native_device)
 	{
@@ -10124,7 +10149,7 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 	}
 	if (g_capture_discovery && static_cast<HWND>(swapchain->get_hwnd()) == g_game_window.load())
 	{
-		capture_scene_pair(queue, swapchain->get_device());
+		capture_scene_pair(queue, swapchain->get_device(), swapchain);
 		// One candidate per game present: do not reuse this frame's copy
 		// or carry it into the next frame.
 		g_capture_hudless_valid.store(false, std::memory_order_release);
