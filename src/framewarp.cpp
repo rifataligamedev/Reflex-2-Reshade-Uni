@@ -7934,6 +7934,7 @@ struct CameraMappedBuffer
 	uint64_t size = 0;
 };
 static std::unordered_map<CameraBufferKey, CameraMappedBuffer, CameraBufferKeyHash> g_camera_mapped_buffers;
+static std::unordered_map<CameraBufferKey, uint64_t, CameraBufferKeyHash> g_camera_buffer_scan_times;
 
 static bool camera_view_matrix_shape(const float *m, bool transposed)
 {
@@ -7965,11 +7966,10 @@ static bool camera_view_matrix_shape(const float *m, bool transposed)
 		}
 	}
 
-	const int translation = transposed ? 12 : 3;
-	return std::fabs(m[translation]) < 0.05f &&
-		std::fabs(m[translation + 1]) < 0.05f &&
-		std::fabs(m[translation + 2]) < 0.05f &&
-		std::fabs(m[15] - 1.0f) < 0.05f;
+	const bool affine_tail = transposed
+		? (std::fabs(m[12]) < 0.05f && std::fabs(m[13]) < 0.05f && std::fabs(m[14]) < 0.05f)
+		: (std::fabs(m[3]) < 0.05f && std::fabs(m[7]) < 0.05f && std::fabs(m[11]) < 0.05f);
+	return affine_tail && std::fabs(m[15] - 1.0f) < 0.05f;
 }
 
 static bool camera_projection_matrix_shape(const float *m, bool transposed)
@@ -8074,6 +8074,21 @@ static bool is_camera_constant_buffer(reshade::api::device *device, reshade::api
 	return true;
 }
 
+
+static bool should_scan_camera_buffer(reshade::api::device *device, reshade::api::resource resource)
+{
+	const CameraBufferKey key{ device, resource.handle };
+	const uint64_t now = GetTickCount64();
+	std::lock_guard<std::mutex> lock(g_camera_matrix_lock);
+	const auto previous = g_camera_buffer_scan_times.find(key);
+	if (previous != g_camera_buffer_scan_times.end() && now - previous->second < 250)
+		return false;
+	if (g_camera_buffer_scan_times.size() > 1024)
+		g_camera_buffer_scan_times.clear();
+	g_camera_buffer_scan_times[key] = now;
+	return true;
+}
+
 static void on_map_camera_buffer(reshade::api::device *device, reshade::api::resource resource,
 	uint64_t offset, uint64_t size, reshade::api::map_access access, void **data)
 {
@@ -8104,10 +8119,11 @@ static void on_unmap_camera_buffer(reshade::api::device *device, reshade::api::r
 		mapped = it->second;
 		g_camera_mapped_buffers.erase(it);
 	}
-	if (mapped.data != nullptr && mapped.size >= 64)
+	if (mapped.data != nullptr && mapped.size >= 64 && should_scan_camera_buffer(device, resource))
 	{
 		const uint8_t *bytes = static_cast<const uint8_t *>(mapped.data) + mapped.offset;
-		scan_camera_matrix_data(bytes, mapped.size, resource.handle, mapped.offset, 0, "mapped constant buffer");
+		const uint64_t source_id = resource.handle ^ reinterpret_cast<uint64_t>(device);
+		scan_camera_matrix_data(bytes, mapped.size, source_id, mapped.offset, 0, "mapped constant buffer");
 	}
 }
 
@@ -8117,12 +8133,14 @@ static bool on_update_camera_buffer(reshade::api::device *device, const void *da
 	if (g_capture_discovery && data != nullptr)
 	{
 		uint64_t buffer_size = 0;
-		if (is_camera_constant_buffer(device, dest, buffer_size) && dest_offset < buffer_size)
+		if (is_camera_constant_buffer(device, dest, buffer_size) && dest_offset < buffer_size &&
+			should_scan_camera_buffer(device, dest))
 		{
 			const uint64_t available = buffer_size - dest_offset;
-			if (size > available)
+			if (size == 0 || size > available)
 				size = available;
-			scan_camera_matrix_data(data, size, dest.handle, dest_offset, 0, "updated constant buffer");
+			const uint64_t source_id = dest.handle ^ reinterpret_cast<uint64_t>(device);
+			scan_camera_matrix_data(data, size, source_id, dest_offset, 0, "updated constant buffer");
 		}
 	}
 	return false;
@@ -8133,17 +8151,31 @@ static void on_destroy_camera_buffer(reshade::api::device *device, reshade::api:
 	if (device == nullptr || resource.handle == 0)
 		return;
 	std::lock_guard<std::mutex> lock(g_camera_matrix_lock);
-	g_camera_mapped_buffers.erase(CameraBufferKey{ device, resource.handle });
+	const CameraBufferKey key{ device, resource.handle };
+	g_camera_mapped_buffers.erase(key);
+	g_camera_buffer_scan_times.erase(key);
 }
 
-static void on_push_constants(reshade::api::command_list *, reshade::api::shader_stage stages,
+static void on_destroy_camera_device(reshade::api::device *device)
+{
+	if (device == nullptr)
+		return;
+	std::lock_guard<std::mutex> lock(g_camera_matrix_lock);
+	for (auto it = g_camera_mapped_buffers.begin(); it != g_camera_mapped_buffers.end();)
+		if (it->first.device == device) it = g_camera_mapped_buffers.erase(it); else ++it;
+	for (auto it = g_camera_buffer_scan_times.begin(); it != g_camera_buffer_scan_times.end();)
+		if (it->first.device == device) it = g_camera_buffer_scan_times.erase(it); else ++it;
+}
+
+static void on_push_constants(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
 	reshade::api::pipeline_layout layout, uint32_t layout_param, uint32_t first,
 	uint32_t count, const void *values)
 {
 	if (!g_capture_discovery ||
 		(static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::shader_stage::all_graphics)) == 0)
 		return;
-	const uint64_t source_id = layout.handle ^ (static_cast<uint64_t>(layout_param) << 32);
+	const uint64_t source_id = layout.handle ^ (static_cast<uint64_t>(layout_param) << 32) ^
+		(cmd != nullptr ? reinterpret_cast<uint64_t>(cmd->get_device()) : 0);
 	scan_camera_matrix_data(values, static_cast<uint64_t>(count) * sizeof(uint32_t), source_id,
 		static_cast<uint64_t>(first) * sizeof(uint32_t), static_cast<uint32_t>(stages), "graphics root constants");
 }
@@ -8847,6 +8879,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 		reshade::register_event<reshade::addon_event::unmap_buffer_region>(on_unmap_camera_buffer);
 		reshade::register_event<reshade::addon_event::update_buffer_region>(on_update_camera_buffer);
 		reshade::register_event<reshade::addon_event::destroy_resource>(on_destroy_camera_buffer);
+		reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_camera_device);
 		reshade::register_event<reshade::addon_event::draw_indexed>(ngx_capture::OnDrawIndexed);
 		reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(ngx_capture::OnDrawIndirect);
 		say("Frame Warp: opt-in capture discovery is tracking draws to bound colour/depth targets");
