@@ -98,6 +98,7 @@
 
 #include "latewarp.h"
 #include "camera_prediction.h"
+#include "d3d12_capture_validation.h"
 #include "hud_capture_pattern.h"
 #include "resource_tracker.hpp"
 #include "base_cap.h"
@@ -9073,40 +9074,11 @@ static ComPtr<ID3D12Resource> make_capture_texture(ID3D12Device *device, DXGI_FO
 	return resource;
 }
 
-static bool capture_copy_format_compatible(DXGI_FORMAT source, DXGI_FORMAT destination)
-{
-	if (source == destination) return true;
-	switch (source)
-	{
-	case DXGI_FORMAT_R8G8B8A8_TYPELESS: return destination == DXGI_FORMAT_R8G8B8A8_UNORM;
-	case DXGI_FORMAT_B8G8R8A8_TYPELESS: return destination == DXGI_FORMAT_B8G8R8A8_UNORM;
-	case DXGI_FORMAT_R10G10B10A2_TYPELESS: return destination == DXGI_FORMAT_R10G10B10A2_UNORM;
-	case DXGI_FORMAT_R16G16B16A16_TYPELESS: return destination == DXGI_FORMAT_R16G16B16A16_FLOAT;
-	case DXGI_FORMAT_R32_TYPELESS:
-	case DXGI_FORMAT_D32_FLOAT: return destination == DXGI_FORMAT_R32_FLOAT;
-	case DXGI_FORMAT_R16_TYPELESS:
-	case DXGI_FORMAT_D16_UNORM: return destination == DXGI_FORMAT_R16_UNORM;
-	default: return false;
-	}
-}
-
-static bool capture_copy_desc_compatible(const D3D12_RESOURCE_DESC &source, const D3D12_RESOURCE_DESC &destination)
-{
-	return source.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-		destination.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-		source.Width == destination.Width && source.Height == destination.Height &&
-		source.DepthOrArraySize == destination.DepthOrArraySize &&
-		source.MipLevels == destination.MipLevels &&
-		source.SampleDesc.Count == destination.SampleDesc.Count &&
-		source.SampleDesc.Quality == destination.SampleDesc.Quality &&
-		capture_copy_format_compatible(source.Format, destination.Format);
-}
-
 static bool copy_capture_texture(ID3D12GraphicsCommandList *list, ID3D12Resource *source,
 	ID3D12Resource *destination, D3D12_RESOURCE_STATES source_state)
 {
 	if (list == nullptr || source == nullptr || destination == nullptr ||
-		!capture_copy_desc_compatible(source->GetDesc(), destination->GetDesc()))
+		!framewarp_capture::copy_desc_compatible(source->GetDesc(), destination->GetDesc()))
 		return false;
 	const bool already_copy_source = source_state == D3D12_RESOURCE_STATE_COPY_SOURCE;
 	D3D12_RESOURCE_BARRIER to[2] = {
@@ -9668,7 +9640,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		colour_desc.SampleDesc.Count != 1 || depth_desc.SampleDesc.Count != 1 ||
 		colour_desc.DepthOrArraySize != 1 || depth_desc.DepthOrArraySize != 1 ||
 		colour_desc.MipLevels != 1 || depth_desc.MipLevels != 1 ||
-		!capture_copy_desc_compatible(colour_desc, captured_colour_desc))
+		!framewarp_capture::copy_desc_compatible(colour_desc, captured_colour_desc))
 	{
 		capture_trace("REJECT", "colour-or-depth-resource-shape-or-copy-format-unsupported");
 		return;
@@ -9718,7 +9690,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 			return;
 		}
 	}
-	if (g_capture_depth == nullptr || !capture_copy_desc_compatible(depth_desc, g_capture_depth->GetDesc()))
+	if (g_capture_depth == nullptr || !framewarp_capture::copy_desc_compatible(depth_desc, g_capture_depth->GetDesc()))
 	{
 		capture_trace("REJECT", "depth-resource-copy-format-or-shape-unsupported");
 		return;
