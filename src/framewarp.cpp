@@ -9504,7 +9504,7 @@ static void flush_capture_dump()
 // is available; the output is still never presented.
 static bool capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	ID3D12Resource *colour, ID3D12Resource *depth, uint32_t width, uint32_t height,
-	const CameraTargetMatrixPair &camera, const float *target_view, bool depth_inverted)
+	const CameraTargetMatrixPair &camera, const float *target_view, bool depth_inverted, bool scene_fallback)
 {
 	if (device == nullptr || list == nullptr || colour == nullptr || depth == nullptr ||
 		!camera.has_view || !camera.has_projection)
@@ -9607,7 +9607,12 @@ static bool capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 		if (evaluated)
 		{
 			if (!g_capture_ngx_probe_done)
-				logf("Frame Warp: NGX accepted a pre-HUD colour capture, matched depth and camera matrices in an off-screen evaluation; output was not presented");
+			{
+				if (scene_fallback)
+					logf("Frame Warp: NGX accepted an off-screen scene-source fallback; HUD separation is unverified and output was not presented");
+				else
+					logf("Frame Warp: NGX accepted a pre-HUD colour capture, matched depth and camera matrices in an off-screen evaluation; output was not presented");
+			}
 			if (target_view != nullptr && target_view != camera.view)
 				logf("Frame Warp: NGX accepted a calibrated post-snapshot camera correction in the off-screen evaluation; output was not presented");
 			g_capture_ngx_probe_done = true;
@@ -9975,7 +9980,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	}
 	g_capture_ngx_probe_last_attempt_ms = GetTickCount64();
 	const bool ngx_accepted = capture_ngx_camera_probe(native_device, g_capture_list.Get(), g_capture_colour.Get(),
-		g_capture_depth.Get(), pair.width, pair.height, camera, target_view, depth_inverted);
+		g_capture_depth.Get(), pair.width, pair.height, camera, target_view, depth_inverted, scene_fallback);
 	bool dump_colour_recorded = false, dump_depth_recorded = false, dump_output_recorded = false;
 	if (dump_this_frame)
 	{
