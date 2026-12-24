@@ -7902,12 +7902,38 @@ static void shot_write()
 
 static bool g_capture_discovery = false;
 
-// A camera matrix is not exposed by the ReShade API. In the opt-in discovery
-// mode, inspect explicit root-constant uploads for common view/projection
-// matrix shapes. This reports candidates only; layout and semantics still need
-// validation before these values can be passed to NGX.
+// Camera matrices are not exposed directly by ReShade. In opt-in discovery
+// mode, inspect CPU-visible constant data for common 4x4 view/projection shapes.
+// Shape matches are hints only; engine convention and frame association remain
+// unverified until correlated with the scene and NGX inputs.
 static std::mutex g_camera_matrix_lock;
 static std::unordered_set<uint64_t> g_camera_matrix_signatures;
+
+struct CameraBufferKey
+{
+	reshade::api::device *device = nullptr;
+	uint64_t handle = 0;
+	bool operator==(const CameraBufferKey &other) const noexcept
+	{
+		return device == other.device && handle == other.handle;
+	}
+};
+struct CameraBufferKeyHash
+{
+	size_t operator()(const CameraBufferKey &key) const noexcept
+	{
+		const size_t a = std::hash<void *>{}(key.device);
+		const size_t b = std::hash<uint64_t>{}(key.handle);
+		return a ^ (b + 0x9e3779b9u + (a << 6) + (a >> 2));
+	}
+};
+struct CameraMappedBuffer
+{
+	const void *data = nullptr;
+	uint64_t offset = 0;
+	uint64_t size = 0;
+};
+static std::unordered_map<CameraBufferKey, CameraMappedBuffer, CameraBufferKeyHash> g_camera_mapped_buffers;
 
 static bool camera_view_matrix_shape(const float *m, bool transposed)
 {
@@ -7959,12 +7985,15 @@ static bool camera_projection_matrix_shape(const float *m, bool transposed)
 	return std::fabs(std::fabs(perspective) - 1.0f) < 0.20f;
 }
 
-static void on_push_constants(reshade::api::command_list *, reshade::api::shader_stage stages,
-	reshade::api::pipeline_layout layout, uint32_t layout_param, uint32_t first,
-	uint32_t count, const void *values)
+static void scan_camera_matrix_data(const void *values, uint64_t byte_size,
+	uint64_t source_id, uint64_t source_byte_offset, uint32_t stages, const char *source_label)
 {
-	if (!g_capture_discovery || values == nullptr || count < 16 || count > 512 ||
-		(static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::shader_stage::all_graphics)) == 0)
+	if (!g_capture_discovery || values == nullptr || byte_size < 64)
+		return;
+	// Constant buffers are bounded to 64 KiB for this discovery pass.
+	const uint64_t scan_bytes = byte_size > 65536 ? 65536 : byte_size;
+	const uint32_t count = static_cast<uint32_t>(scan_bytes / sizeof(float));
+	if (count < 16)
 		return;
 
 	const float *data = static_cast<const float *>(values);
@@ -8006,8 +8035,7 @@ static void on_push_constants(reshade::api::command_list *, reshade::api::shader
 	{
 		if (offset < 0)
 			return;
-		uint64_t key = layout.handle ^ (static_cast<uint64_t>(layout_param) << 32) ^
-			(static_cast<uint64_t>(first + static_cast<uint32_t>(offset)) << 16) ^
+		uint64_t key = source_id ^ ((source_byte_offset + static_cast<uint64_t>(offset) * sizeof(float)) << 16) ^
 			(static_cast<uint64_t>(stages) << 1) ^ kind;
 		key ^= key >> 30; key *= 0xbf58476d1ce4e5b9ull;
 		key ^= key >> 27; key *= 0x94d049bb133111ebull;
@@ -8015,16 +8043,17 @@ static void on_push_constants(reshade::api::command_list *, reshade::api::shader
 		bool fresh = false;
 		{
 			std::lock_guard<std::mutex> lock(g_camera_matrix_lock);
-			if (g_camera_matrix_signatures.size() < 256)
+			if (g_camera_matrix_signatures.size() < 512)
 				fresh = g_camera_matrix_signatures.insert(key).second;
 		}
 		if (fresh)
 		{
-			char message[320] = {};
+			char message[352] = {};
 			snprintf(message, sizeof(message),
-				"Frame Warp: possible %s matrix in graphics root constants (layout 0x%llX, parameter %u, value offset %u, %s storage); not yet validated",
-				label, static_cast<unsigned long long>(layout.handle), layout_param,
-				first + static_cast<uint32_t>(offset), transposed ? "transposed" : "row-major");
+				"Frame Warp: possible %s matrix in %s (source 0x%llX, byte offset %llu, %s storage); not yet validated",
+				label, source_label, static_cast<unsigned long long>(source_id),
+				static_cast<unsigned long long>(source_byte_offset + static_cast<uint64_t>(offset) * sizeof(float)),
+				transposed ? "transposed" : "row-major");
 			reshade::log::message(reshade::log::level::info, message);
 		}
 	};
@@ -8032,7 +8061,94 @@ static void on_push_constants(reshade::api::command_list *, reshade::api::shader
 	report(projection_offset, 2, projection_transposed, "projection");
 }
 
-static void on_present_inner(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain);
+static bool is_camera_constant_buffer(reshade::api::device *device, reshade::api::resource resource,
+	uint64_t &buffer_size)
+{
+	if (device == nullptr || resource.handle == 0)
+		return false;
+	const reshade::api::resource_desc desc = device->get_resource_desc(resource);
+	if (desc.type != reshade::api::resource_type::buffer ||
+		(static_cast<uint32_t>(desc.usage) & static_cast<uint32_t>(reshade::api::resource_usage::constant_buffer)) == 0)
+		return false;
+	buffer_size = desc.buffer.size;
+	return true;
+}
+
+static void on_map_camera_buffer(reshade::api::device *device, reshade::api::resource resource,
+	uint64_t offset, uint64_t size, reshade::api::map_access access, void **data)
+{
+	if (!g_capture_discovery || data == nullptr || *data == nullptr || access == reshade::api::map_access::read_only)
+		return;
+	uint64_t buffer_size = 0;
+	if (!is_camera_constant_buffer(device, resource, buffer_size) || offset >= buffer_size)
+		return;
+	const uint64_t available = buffer_size - offset;
+	if (size == 0 || size > available)
+		size = available;
+	if (size > 65536)
+		size = 65536;
+	std::lock_guard<std::mutex> lock(g_camera_matrix_lock);
+	g_camera_mapped_buffers[CameraBufferKey{ device, resource.handle }] = CameraMappedBuffer{ *data, offset, size };
+}
+
+static void on_unmap_camera_buffer(reshade::api::device *device, reshade::api::resource resource)
+{
+	if (!g_capture_discovery || device == nullptr || resource.handle == 0)
+		return;
+	CameraMappedBuffer mapped;
+	{
+		std::lock_guard<std::mutex> lock(g_camera_matrix_lock);
+		const auto it = g_camera_mapped_buffers.find(CameraBufferKey{ device, resource.handle });
+		if (it == g_camera_mapped_buffers.end())
+			return;
+		mapped = it->second;
+		g_camera_mapped_buffers.erase(it);
+	}
+	if (mapped.data != nullptr && mapped.size >= 64)
+	{
+		const uint8_t *bytes = static_cast<const uint8_t *>(mapped.data) + mapped.offset;
+		scan_camera_matrix_data(bytes, mapped.size, resource.handle, mapped.offset, 0, "mapped constant buffer");
+	}
+}
+
+static bool on_update_camera_buffer(reshade::api::device *device, const void *data,
+	reshade::api::resource dest, uint64_t dest_offset, uint64_t size)
+{
+	if (g_capture_discovery && data != nullptr)
+	{
+		uint64_t buffer_size = 0;
+		if (is_camera_constant_buffer(device, dest, buffer_size) && dest_offset < buffer_size)
+		{
+			const uint64_t available = buffer_size - dest_offset;
+			if (size > available)
+				size = available;
+			scan_camera_matrix_data(data, size, dest.handle, dest_offset, 0, "updated constant buffer");
+		}
+	}
+	return false;
+}
+
+static void on_destroy_camera_buffer(reshade::api::device *device, reshade::api::resource resource)
+{
+	if (device == nullptr || resource.handle == 0)
+		return;
+	std::lock_guard<std::mutex> lock(g_camera_matrix_lock);
+	g_camera_mapped_buffers.erase(CameraBufferKey{ device, resource.handle });
+}
+
+static void on_push_constants(reshade::api::command_list *, reshade::api::shader_stage stages,
+	reshade::api::pipeline_layout layout, uint32_t layout_param, uint32_t first,
+	uint32_t count, const void *values)
+{
+	if (!g_capture_discovery ||
+		(static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::shader_stage::all_graphics)) == 0)
+		return;
+	const uint64_t source_id = layout.handle ^ (static_cast<uint64_t>(layout_param) << 32);
+	scan_camera_matrix_data(values, static_cast<uint64_t>(count) * sizeof(uint32_t), source_id,
+		static_cast<uint64_t>(first) * sizeof(uint32_t), static_cast<uint32_t>(stages), "graphics root constants");
+}
+
+static void on_present_inner(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain);static void on_present_inner(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain);
 static void on_present(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain, const reshade::api::rect *, const reshade::api::rect *,
 	uint32_t, const reshade::api::rect *)
 {
@@ -8727,6 +8843,10 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 		reshade::register_event<reshade::addon_event::barrier>(ngx_capture::OnBarrier);
 		reshade::register_event<reshade::addon_event::draw>(ngx_capture::OnDraw);
 		reshade::register_event<reshade::addon_event::push_constants>(on_push_constants);
+		reshade::register_event<reshade::addon_event::map_buffer_region>(on_map_camera_buffer);
+		reshade::register_event<reshade::addon_event::unmap_buffer_region>(on_unmap_camera_buffer);
+		reshade::register_event<reshade::addon_event::update_buffer_region>(on_update_camera_buffer);
+		reshade::register_event<reshade::addon_event::destroy_resource>(on_destroy_camera_buffer);
 		reshade::register_event<reshade::addon_event::draw_indexed>(ngx_capture::OnDrawIndexed);
 		reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(ngx_capture::OnDrawIndirect);
 		say("Frame Warp: opt-in capture discovery is tracking draws to bound colour/depth targets");
