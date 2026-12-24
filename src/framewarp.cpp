@@ -9287,12 +9287,14 @@ static void capture_hud_execute(reshade::api::command_queue *queue, reshade::api
 }
 
 // Emit rate-limited capture diagnostics into framewarp-trace.csv when tracing is enabled.
+static std::mutex g_capture_trace_lock;
 static void capture_trace(const char *event, const char *detail)
 {
 	if (g_trace == nullptr)
 		return;
 	static char previous[256] = {};
 	static uint64_t previous_at_ms = 0;
+	std::lock_guard<std::mutex> lock(g_capture_trace_lock);
 	char key[256] = {};
 	_snprintf_s(key, sizeof(key), _TRUNCATE, "%s:%s", event, detail);
 	const uint64_t now = GetTickCount64();
@@ -9311,7 +9313,7 @@ static void capture_trace(const char *event, const char *detail)
 // is available; the output is still never presented.
 static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	ID3D12Resource *colour, ID3D12Resource *depth, uint32_t width, uint32_t height,
-	const CameraTargetMatrixPair &camera, const float *target_view)
+	const CameraTargetMatrixPair &camera, const float *target_view, bool depth_inverted)
 {
 	if (device == nullptr || list == nullptr || colour == nullptr || depth == nullptr ||
 		!camera.has_view || !camera.has_projection)
@@ -9390,6 +9392,7 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 		probe.height = height;
 		probe.depthWidth = static_cast<uint32_t>(depth_desc.Width);
 		probe.depthHeight = depth_desc.Height;
+	probe.depthInverted = depth_inverted;
 		// Use matrices paired with this exact scene target. A target-view
 		// correction is supplied only after the rolling mouse prediction model
 		// has independently passed its recent error checks.
@@ -9549,6 +9552,9 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		target_view = predicted_view;
 	}
 
+	const bool depth_inverted = GetFileAttributesW(beside(L"framewarp-depth-inverted.on").c_str()) != INVALID_FILE_ATTRIBUTES;
+	capture_trace("DEPTH_MODE", depth_inverted ? "inverted (framewarp-depth-inverted.on)" : "normal/default (no override marker)");
+
 	D3D12_RESOURCE_STATES depth_state;
 	if (!capture_native_state(pair.depth_access, depth_state))
 	{
@@ -9628,6 +9634,11 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		return; // Unknown depth encodings are not guessed.
 	}
 
+	if (depth_desc.Width != colour_desc.Width || depth_desc.Height != colour_desc.Height)
+	{
+		capture_trace("REJECT", "depth-colour-dimensions-do-not-match");
+		return;
+	}
 	const bool colour_mismatch = g_capture_colour == nullptr ||
 		g_capture_colour->GetDesc().Width != colour_desc.Width ||
 		g_capture_colour->GetDesc().Height != colour_desc.Height ||
@@ -9663,13 +9674,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		return;
 	}
 	capture_ngx_camera_probe(native_device, g_capture_list.Get(), g_capture_colour.Get(),
-		g_capture_depth.Get(), pair.width, pair.height, camera, target_view);
-	char accepted[160] = {};
-	_snprintf_s(accepted, sizeof(accepted), _TRUNCATE,
-		"%ux%u colour=%u depth=%u predicted=%u depthInverted=0 outputPresented=0",
-		pair.width, pair.height, static_cast<unsigned>(colour_format), static_cast<unsigned>(depth_format),
-		target_view != camera.view ? 1u : 0u);
-	capture_trace("GPU_CAPTURE_SUBMITTED", accepted);
+		g_capture_depth.Get(), pair.width, pair.height, camera, target_view, depth_inverted);
 	if (FAILED(g_capture_list->Close()))
 	{
 		g_capture_failed = true;
@@ -9684,6 +9689,13 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		return;
 	}
 	g_capture_sent = signal;
+	char accepted[192] = {};
+	_snprintf_s(accepted, sizeof(accepted), _TRUNCATE,
+		"%ux%u colour=%u depth=%u predicted=%u depthInverted=%u outputPresented=0 fence=%llu",
+		pair.width, pair.height, static_cast<unsigned>(colour_format), static_cast<unsigned>(depth_format),
+		target_view != camera.view ? 1u : 0u, depth_inverted ? 1u : 0u,
+		static_cast<unsigned long long>(signal));
+	capture_trace("GPU_CAPTURE_SUBMITTED", accepted);
 	g_capture_hudless_valid.store(false, std::memory_order_release);
 
 	uint64_t signature = pair.colour_handle ^ (pair.depth_handle + 0x9e3779b97f4a7c15ull);
