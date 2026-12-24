@@ -9071,10 +9071,24 @@ static bool copy_capture_texture(ID3D12GraphicsCommandList *list, ID3D12Resource
 	return true;
 }
 
-static void capture_hud_pipeline(reshade::api::device *device, reshade::api::pipeline_layout layout,
-	uint32_t count, const reshade::api::pipeline_subobject *subobjects, reshade::api::pipeline pipeline)
+static void capture_hud_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uint32_t count,
+	const reshade::api::pipeline_subobject *subobjects, reshade::api::pipeline pipeline)
 {
-	hudlook_pipeline(device, layout, count, subobjects, pipeline);
+	HudPipeline info;
+	for (uint32_t i = 0; i < count; ++i)
+	{
+		const auto &one = subobjects[i];
+		if (one.data == nullptr || one.count == 0) continue;
+		if (one.type == reshade::api::pipeline_subobject_type::blend_state)
+		{
+			const auto &blend = *static_cast<const reshade::api::blend_desc *>(one.data);
+			info.blend = blend.blend_enable[0];
+			info.src = static_cast<uint8_t>(blend.source_color_blend_factor[0]);
+			info.dst = static_cast<uint8_t>(blend.dest_color_blend_factor[0]);
+		}
+	}
+	std::lock_guard<std::mutex> lock(g_hudlook_lock);
+	g_hud_pipelines[pipeline.handle] = info;
 }
 static void capture_hud_bind(reshade::api::command_list *list, reshade::api::pipeline_stage, reshade::api::pipeline pipeline)
 {
@@ -9284,10 +9298,9 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 			D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 		list->ResourceBarrier(1, &to_output);
 
-		// The MIT-licensed reflex2-warp-lab confirms that NGX can read its
-		// 128-byte Latewarp.MatrixBuffer at GPU execution time. Keep this
-		// upload resource alive beyond command submission; the probe runs once
-		// per device, so no in-flight rewrite or extra fence is needed here.
+		// The MIT-licensed reflex2-warp-lab confirms that NGX reads its
+		// 128-byte Latewarp.MatrixBuffer at GPU execution time. This upload
+		// resource is updated only after the previous capture fence completes.
 		if (g_capture_matrix_buffer == nullptr)
 		{
 			D3D12_HEAP_PROPERTIES heap = {};
@@ -9337,13 +9350,14 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 		D3D12_RESOURCE_BARRIER from_output = transition(g_capture_output.Get(),
 			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
 		list->ResourceBarrier(1, &from_output);
-		if (evaluated && !g_capture_ngx_probe_done)
+		if (evaluated)
 		{
+			if (!g_capture_ngx_probe_done)
+				logf("Frame Warp: NGX accepted a pre-HUD colour capture, matched depth and camera matrices in an off-screen evaluation; output was not presented");
 			g_capture_ngx_probe_done = true;
-			logf("Frame Warp: NGX accepted a pre-HUD colour capture, matched depth and camera matrices in an off-screen evaluation; output was not presented");
 		}
-		else
-			logf("Frame Warp: NGX capture probe failed (%s)", g_warp.status().c_str());
+		else if (!g_capture_ngx_probe_done)
+			logf("Frame Warp: NGX capture evaluation failed (%s)", g_warp.status().c_str());
 	}
 }
 
@@ -9400,9 +9414,8 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		camera.view_game_took != camera.view_arrived_count)
 		return;
 
-	D3D12_RESOURCE_STATES colour_state, depth_state;
-	if (!capture_native_state(pair.colour_access, colour_state) ||
-		!capture_native_state(pair.depth_access, depth_state))
+	D3D12_RESOURCE_STATES depth_state;
+	if (!capture_native_state(pair.depth_access, depth_state))
 		return;
 
 	ID3D12CommandQueue *native_queue = reinterpret_cast<ID3D12CommandQueue *>(queue->get_native());
@@ -9417,6 +9430,9 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	if (g_capture_device.Get() != native_device)
 	{
 		g_capture_colour.Reset();
+		g_capture_hudless_valid.store(false, std::memory_order_release);
+		g_capture_hudless_source.store(0, std::memory_order_release);
+		g_capture_hudless_at_ms.store(0, std::memory_order_release);
 		g_capture_depth.Reset();
 		g_capture_output.Reset();
 		g_capture_ngx_probe_done = false;
