@@ -9407,6 +9407,7 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 			probe.matrixBuffer = g_capture_matrix_buffer.Get();
 		}
 		const bool evaluated = g_warp.evaluate(list, probe);
+		capture_trace("NGX_EVALUATE", evaluated ? "accepted off-screen evaluation" : g_warp.status().c_str());
 
 		D3D12_RESOURCE_BARRIER from_output = transition(g_capture_output.Get(),
 			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
