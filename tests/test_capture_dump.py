@@ -1,4 +1,6 @@
 import importlib.util
+import contextlib
+import io
 import pathlib
 import struct
 import tempfile
@@ -42,10 +44,13 @@ class CaptureDumpInspectorTests(unittest.TestCase):
             folder.joinpath("framewarp-capture.txt").write_text(
                 "width=2\nheight=2\ncolour_format=28\ncolour_row_bytes=8\n"
                 "depth_format=41\ndepth_row_bytes=8\noutput_format=10\noutput_row_bytes=16\n"
-                "ngx_output_included=1\nngx_accepted=1\ndepth_inverted=0\n"
+                "ngx_output_included=1\nngx_accepted=1\nscene_fallback_unverified=1\ndepth_inverted=0\n"
                 "camera_predicted=0\ncapture_time_ms=1\ncolour_written=1\n"
                 "depth_written=1\noutput_written=1\n", encoding="ascii")
-            INSPECTOR.convert(folder)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                INSPECTOR.convert(folder)
+            self.assertIn("scene fallback HUD-unverified=True", output.getvalue())
             for name in ("framewarp-capture-colour.png", "framewarp-capture-depth.png",
                          "framewarp-capture-output.png"):
                 image = folder / name
