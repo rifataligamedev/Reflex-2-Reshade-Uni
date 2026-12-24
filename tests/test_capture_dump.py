@@ -44,11 +44,13 @@ class CaptureDumpInspectorTests(unittest.TestCase):
                 (1.0, 1.0, 1.0, 1.0), (2.0, 1.5, 1.0, 1.0)))
             folder.joinpath("framewarp-capture-output.raw").write_bytes(fp16)
             folder.joinpath("framewarp-capture-ui.raw").write_bytes(bytes((255, 0, 0, 128)) * 4)
+            folder.joinpath("framewarp-capture-backbuffer.raw").write_bytes(bytes((0, 255, 0, 255)) * 4)
             folder.joinpath("framewarp-capture.txt").write_text(
                 "width=2\nheight=2\ncolour_format=28\ncolour_row_bytes=8\n"
                 "depth_format=41\ndepth_row_bytes=8\noutput_format=10\noutput_row_bytes=16\n"
                 "ngx_output_included=1\nngx_accepted=1\nui_layer_included=1\nui_layer_format=28\nui_layer_row_bytes=8\n"
-                "ui_layer_written=1\nscene_fallback_unverified=1\ndepth_inverted=0\n"
+                "ui_layer_written=1\nbackbuffer_included=1\nbackbuffer_format=28\nbackbuffer_row_bytes=8\n"
+                "backbuffer_written=1\nscene_fallback_unverified=1\ndepth_inverted=0\n"
                 "camera_predicted=0\ncapture_time_ms=1\ncolour_written=1\n"
                 "depth_written=1\noutput_written=1\n", encoding="ascii")
             output = io.StringIO()
@@ -56,7 +58,7 @@ class CaptureDumpInspectorTests(unittest.TestCase):
                 INSPECTOR.convert(folder)
             self.assertIn("scene fallback HUD-unverified=True", output.getvalue())
             for name in ("framewarp-capture-colour.png", "framewarp-capture-depth.png",
-                         "framewarp-capture-output.png", "framewarp-capture-ui.png"):
+                         "framewarp-capture-output.png", "framewarp-capture-ui.png", "framewarp-capture-backbuffer.png"):
                 image = folder / name
                 self.assertTrue(image.is_file())
                 data = image.read_bytes()

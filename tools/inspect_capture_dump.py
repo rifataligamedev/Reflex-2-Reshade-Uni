@@ -185,6 +185,18 @@ def convert(folder):
             print("Wrote framewarp-capture-output.png")
     else:
         print("No accepted NGX output in this dump")
+    if meta.get("backbuffer_included", 0) and meta.get("backbuffer_written", 0):
+        fmt = meta["backbuffer_format"]
+        if fmt not in colour_bpp:
+            print(f"Unsupported backbuffer DXGI_FORMAT {fmt}; raw file left untouched.")
+        else:
+            data = raw_file(folder, "framewarp-capture-backbuffer.raw", w, h,
+                            meta["backbuffer_row_bytes"], colour_bpp[fmt])
+            write_png(folder / "framewarp-capture-backbuffer.png", w, h, 3, colour_rgb(data, w, h, fmt))
+            print("Wrote framewarp-capture-backbuffer.png (final composed image)")
+    else:
+        print("Final backbuffer capture unavailable")
+
     if meta.get("ui_layer_included", 0) and meta.get("ui_layer_written", 0):
         fmt = meta["ui_layer_format"]
         if fmt not in ui_bpp:
