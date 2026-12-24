@@ -35,7 +35,7 @@ Convert the raw files into viewable PNGs with the included standard-library-only
 python tools/inspect_capture_dump.py "[folder containing the dump]"
 ```
 
-It creates colour, depth and (when available) NGX output PNGs. FP16 colour uses a simple display tone map for inspection, not a color-managed HDR conversion. The Windows CI also runs synthetic conversion tests.
+It creates colour, depth and (when available) NGX output PNGs. Floating-point colour uses a simple display tone map for inspection, not a color-managed HDR conversion. The Windows CI also runs synthetic conversion tests.
 
 Depth orientation is **not automatically detected**. Do not enable the inverted marker merely because a game uses D3D12 or a particular depth format. Establish the correct mode from a known scene/game-specific evidence first.
 
