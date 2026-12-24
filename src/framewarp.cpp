@@ -7948,6 +7948,7 @@ struct CameraMatrixCandidate
 static std::unordered_map<CameraBufferKey, CameraMappedBuffer, CameraBufferKeyHash> g_camera_mapped_buffers;
 static std::unordered_map<CameraBufferKey, uint64_t, CameraBufferKeyHash> g_camera_buffer_scan_times;
 static std::unordered_map<CameraBufferKey, CameraMatrixCandidate, CameraBufferKeyHash> g_camera_matrix_candidates;
+static std::unordered_set<uint64_t> g_camera_target_correlations;
 
 static bool camera_view_matrix_shape(const float *m, bool transposed)
 {
@@ -8207,6 +8208,63 @@ static void on_destroy_camera_device(reshade::api::device *device)
 		if (it->first.device == device) it = g_camera_buffer_scan_times.erase(it); else ++it;
 	for (auto it = g_camera_matrix_candidates.begin(); it != g_camera_matrix_candidates.end();)
 		if (it->first.device == device) it = g_camera_matrix_candidates.erase(it); else ++it;
+}
+
+
+namespace ngx_capture
+{
+	void OnSceneTargetBufferBindings(reshade::api::device *device,
+	                                 const std::vector<TargetBufferObservation> &observations)
+	{
+		if (!g_capture_discovery || device == nullptr || observations.empty())
+			return;
+
+		const uint64_t now = GetTickCount64();
+		std::vector<std::string> messages;
+		{
+			std::lock_guard<std::mutex> lock(g_camera_matrix_lock);
+			for (const TargetBufferObservation &observation : observations)
+			{
+				for (const auto &buffer : observation.buffers)
+				{
+					const CameraBufferKey key{ device, buffer.first };
+					const auto candidate = g_camera_matrix_candidates.find(key);
+					if (candidate == g_camera_matrix_candidates.end())
+						continue;
+					const CameraMatrixCandidate &matrix = candidate->second;
+					if ((!matrix.has_view && !matrix.has_projection) ||
+						now < matrix.updated_at_ms || now - matrix.updated_at_ms > 2000)
+						continue;
+
+					uint64_t signature = reinterpret_cast<uint64_t>(device);
+					signature ^= observation.target_handle + 0x9e3779b97f4a7c15ull + (signature << 6) + (signature >> 2);
+					signature ^= buffer.first + 0x9e3779b97f4a7c15ull + (signature << 6) + (signature >> 2);
+					signature ^= observation.depth_stencil ? 0xd6e8feb86659fd93ull : 0;
+					signature ^= signature >> 30; signature *= 0xbf58476d1ce4e5b9ull;
+					signature ^= signature >> 27; signature *= 0x94d049bb133111ebull;
+					signature ^= signature >> 31;
+					if (g_camera_target_correlations.size() >= 512)
+						g_camera_target_correlations.clear();
+					if (!g_camera_target_correlations.insert(signature).second)
+						continue;
+
+					char message[384] = {};
+					snprintf(message, sizeof(message),
+						"Frame Warp: target 0x%llX (%s) uses matrix-looking constant buffer 0x%llX (%sview, %sprojection, %llu draws); camera meaning and frame timing remain unverified",
+						static_cast<unsigned long long>(observation.target_handle),
+						observation.depth_stencil ? "depth" : "colour",
+						static_cast<unsigned long long>(buffer.first),
+						matrix.has_view ? "" : "no ",
+						matrix.has_projection ? "" : "no ",
+						static_cast<unsigned long long>(buffer.second));
+					messages.emplace_back(message);
+				}
+			}
+		}
+
+		for (const std::string &message : messages)
+			reshade::log::message(reshade::log::level::info, message.c_str());
+	}
 }
 
 static void on_push_constants(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
