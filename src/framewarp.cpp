@@ -9363,13 +9363,15 @@ static bool capture_hud_observe_draw(reshade::api::command_list *list)
 		pipeline.src_alpha == static_cast<uint8_t>(reshade::api::blend_factor::one) &&
 		pipeline.dst_alpha == static_cast<uint8_t>(reshade::api::blend_factor::one_minus_source_alpha) &&
 		pipeline.op_alpha == static_cast<uint8_t>(reshade::api::blend_op::add);
-	const bool alpha_blend = pipeline.blend && pipeline.depth_state_known && !pipeline.depth &&
-		colour_alpha_blend && alpha_channel_blend;
+	// Keep the established scene/HUD boundary detector based on RGB blending;
+	// the separate UI-layer detector additionally requires a meaningful alpha equation.
+	const bool alpha_blend = pipeline.blend && pipeline.depth_state_known && !pipeline.depth && colour_alpha_blend;
+	const bool ui_alpha_blend = alpha_blend && alpha_channel_blend;
 	if (g_capture_ui_discovery)
 	{
 		std::lock_guard<std::mutex> lock(g_capture_hud_lock);
 		auto &stored = g_capture_hud_lists[native];
-		ui_layer_candidate::observe_draw(stored.ui_layer, state.target, alpha_blend,
+		ui_layer_candidate::observe_draw(stored.ui_layer, state.target, ui_alpha_blend,
 			pipeline.depth_state_known, pipeline.depth, state.target_count == 1, !state.has_depth_target);
 	}
 	hud_capture_pattern::Action action;
