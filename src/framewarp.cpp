@@ -8007,6 +8007,7 @@ static std::unordered_map<CameraBufferKey, CameraTargetMatrixPair, CameraBufferK
 static std::unordered_map<CameraBufferKey, SceneTargetPairCandidate, CameraBufferKeyHash> g_scene_target_pairs;
 static std::unordered_set<uint64_t> g_camera_target_correlations;
 static std::unordered_set<uint64_t> g_camera_pair_correlations;
+static std::unordered_set<uint64_t> g_scene_pair_correlations;
 
 static bool camera_view_matrix_shape(const float *m, bool transposed)
 {
