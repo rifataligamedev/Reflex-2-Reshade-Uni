@@ -8874,6 +8874,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 		reshade::register_event<reshade::addon_event::draw>(ngx_capture::OnDraw);
 		reshade::register_event<reshade::addon_event::push_constants>(on_push_constants);
 		reshade::register_event<reshade::addon_event::push_descriptors>(ngx_capture::OnPushDescriptors);
+		reshade::register_event<reshade::addon_event::update_descriptor_tables>(ngx_capture::OnUpdateDescriptorTables);
+		reshade::register_event<reshade::addon_event::copy_descriptor_tables>(ngx_capture::OnCopyDescriptorTables);
+		reshade::register_event<reshade::addon_event::bind_descriptor_tables>(ngx_capture::OnBindDescriptorTables);
 		reshade::register_event<reshade::addon_event::map_buffer_region>(on_map_camera_buffer);
 		reshade::register_event<reshade::addon_event::unmap_buffer_region>(on_unmap_camera_buffer);
 		reshade::register_event<reshade::addon_event::update_buffer_region>(on_update_camera_buffer);
