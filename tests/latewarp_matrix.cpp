@@ -64,6 +64,9 @@ int main()
 	target[13] = 1.0f;
 	Latewarp::buildMatrixBuffer(buffer, target, identity_matrix,
 		translated, identity_matrix);
+	assert(std::fabs(buffer[12] - 7.0f) < 1.0e-4f);
+	assert(std::fabs(buffer[13] + 3.0f) < 1.0e-4f);
+	assert(std::fabs(buffer[14] - 5.0f) < 1.0e-4f);
 	multiply(buffer, buffer + 16, product);
 	assert_identity(product);
 
