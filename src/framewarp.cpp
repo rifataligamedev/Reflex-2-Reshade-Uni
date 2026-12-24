@@ -8009,8 +8009,11 @@ struct CameraMouseCalibration
 	uint64_t prediction_matches = 0;
 	double prediction_error_sum = 0.0;
 	double recent_prediction_errors[15] = {};
+	bool recent_prediction_matches[15] = {};
 	uint32_t recent_prediction_count = 0;
 	uint32_t recent_prediction_next = 0;
+	uint32_t recent_prediction_match_count = 0;
+	bool prediction_reliable = false;
 	double total_angle = 0.0;
 	double total_rotation_x = 0.0, total_rotation_y = 0.0, total_rotation_z = 0.0;
 	double total_mouse_x = 0.0, total_mouse_y = 0.0;
@@ -8650,25 +8653,52 @@ namespace ngx_capture
 										const double tolerance = std::max(0.0015, actual_angle * 0.35);
 										++calibration.prediction_samples;
 										calibration.prediction_error_sum += error;
-										calibration.recent_prediction_errors[calibration.recent_prediction_next] = error;
-										calibration.recent_prediction_next = (calibration.recent_prediction_next + 1) % 15;
-										calibration.recent_prediction_count = std::min<uint32_t>(15, calibration.recent_prediction_count + 1);
-										if (error <= tolerance)
+										const bool matched = error <= tolerance;
+										const uint32_t slot = calibration.recent_prediction_next;
+										if (calibration.recent_prediction_count == 15 && calibration.recent_prediction_matches[slot])
+											--calibration.recent_prediction_match_count;
+										calibration.recent_prediction_errors[slot] = error;
+										calibration.recent_prediction_matches[slot] = matched;
+										if (matched)
+										{
 											++calibration.prediction_matches;
+											++calibration.recent_prediction_match_count;
+										}
+										calibration.recent_prediction_next = (slot + 1) % 15;
+										calibration.recent_prediction_count = std::min<uint32_t>(15, calibration.recent_prediction_count + 1);
+										double recent_sorted[15] = {};
+										memcpy(recent_sorted, calibration.recent_prediction_errors,
+										sizeof(double) * calibration.recent_prediction_count);
+										std::sort(recent_sorted, recent_sorted + calibration.recent_prediction_count);
+										const double recent_median = recent_sorted[calibration.recent_prediction_count / 2];
+										const bool was_reliable = calibration.prediction_reliable;
+										calibration.prediction_reliable =
+										calibration.recent_prediction_count == 15 &&
+										calibration.recent_prediction_match_count >= 12 &&
+										recent_median <= 0.003;
+										if (calibration.prediction_reliable != was_reliable)
+										{
+											char reliability[192] = {};
+											snprintf(reliability, sizeof(reliability),
+												"Frame Warp: camera prediction model %s (recent median error %.5f rad, %u/15 within tolerance); target camera unchanged",
+												calibration.prediction_reliable ? "reliable" : "not reliable",
+												recent_median, calibration.recent_prediction_match_count);
+											messages.emplace_back(reliability);
+										}
 										if (calibration.prediction_samples == 12 || calibration.prediction_samples == 30)
 										{
-											char validation[256] = {};
-											snprintf(validation, sizeof(validation),
-												"Frame Warp: camera prediction validation %llu samples, %llu within tolerance, mean matrix-space error %.5f rad; target camera still unchanged",
-												static_cast<unsigned long long>(calibration.prediction_samples),
-												static_cast<unsigned long long>(calibration.prediction_matches),
-												calibration.prediction_error_sum / calibration.prediction_samples);
+										char validation[256] = {};
+										snprintf(validation, sizeof(validation),
+											"Frame Warp: camera prediction validation %llu samples, %llu within tolerance, mean error %.5f rad, recent median %.5f rad (%u/15); target unchanged",
+											static_cast<unsigned long long>(calibration.prediction_samples),
+											static_cast<unsigned long long>(calibration.prediction_matches),
+											calibration.prediction_error_sum / calibration.prediction_samples,
+											recent_median, calibration.recent_prediction_match_count);
 											messages.emplace_back(validation);
 										}
 									}
 								}
 
-								if ((abs_dx >= 12.0 || abs_dy >= 12.0) && angle < 0.0006981317)
 								if ((abs_dx >= 12.0 || abs_dy >= 12.0) && angle < 0.0006981317)
 								{
 									if (++calibration.still_mouse_streak >= 3 && !calibration.camera_still_during_mouse)
