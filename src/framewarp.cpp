@@ -9073,10 +9073,40 @@ static ComPtr<ID3D12Resource> make_capture_texture(ID3D12Device *device, DXGI_FO
 	return resource;
 }
 
+static bool capture_copy_format_compatible(DXGI_FORMAT source, DXGI_FORMAT destination)
+{
+	if (source == destination) return true;
+	switch (source)
+	{
+	case DXGI_FORMAT_R8G8B8A8_TYPELESS: return destination == DXGI_FORMAT_R8G8B8A8_UNORM;
+	case DXGI_FORMAT_B8G8R8A8_TYPELESS: return destination == DXGI_FORMAT_B8G8R8A8_UNORM;
+	case DXGI_FORMAT_R10G10B10A2_TYPELESS: return destination == DXGI_FORMAT_R10G10B10A2_UNORM;
+	case DXGI_FORMAT_R16G16B16A16_TYPELESS: return destination == DXGI_FORMAT_R16G16B16A16_FLOAT;
+	case DXGI_FORMAT_R32_TYPELESS:
+	case DXGI_FORMAT_D32_FLOAT: return destination == DXGI_FORMAT_R32_FLOAT;
+	case DXGI_FORMAT_R16_TYPELESS:
+	case DXGI_FORMAT_D16_UNORM: return destination == DXGI_FORMAT_R16_UNORM;
+	default: return false;
+	}
+}
+
+static bool capture_copy_desc_compatible(const D3D12_RESOURCE_DESC &source, const D3D12_RESOURCE_DESC &destination)
+{
+	return source.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+		destination.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+		source.Width == destination.Width && source.Height == destination.Height &&
+		source.DepthOrArraySize == destination.DepthOrArraySize &&
+		source.MipLevels == destination.MipLevels &&
+		source.SampleDesc.Count == destination.SampleDesc.Count &&
+		source.SampleDesc.Quality == destination.SampleDesc.Quality &&
+		capture_copy_format_compatible(source.Format, destination.Format);
+}
+
 static bool copy_capture_texture(ID3D12GraphicsCommandList *list, ID3D12Resource *source,
 	ID3D12Resource *destination, D3D12_RESOURCE_STATES source_state)
 {
-	if (list == nullptr || source == nullptr || destination == nullptr)
+	if (list == nullptr || source == nullptr || destination == nullptr ||
+		!capture_copy_desc_compatible(source->GetDesc(), destination->GetDesc()))
 		return false;
 	const bool already_copy_source = source_state == D3D12_RESOURCE_STATE_COPY_SOURCE;
 	D3D12_RESOURCE_BARRIER to[2] = {
@@ -9166,7 +9196,8 @@ static bool capture_hudless_colour(reshade::api::command_list *list, uint64_t ta
 {
 	if (list == nullptr || target == 0 || list->get_device()->get_api() != reshade::api::device_api::d3d12)
 		return false;
-	std::lock_guard<std::mutex> capture_lock(g_capture_pipeline_lock);
+	std::unique_lock<std::mutex> capture_lock(g_capture_pipeline_lock, std::try_to_lock);
+	if (!capture_lock.owns_lock()) return false; // Never stall a game draw callback behind present-time NGX work.
 	ID3D12Device *device = reinterpret_cast<ID3D12Device *>(list->get_device()->get_native());
 	ID3D12GraphicsCommandList *native_list = reinterpret_cast<ID3D12GraphicsCommandList *>(list->get_native());
 	if (device == nullptr || native_list == nullptr || native_list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
@@ -9435,7 +9466,12 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	if (!g_capture_discovery || queue == nullptr || device == nullptr ||
 		device->get_api() != reshade::api::device_api::d3d12)
 		return;
-	std::lock_guard<std::mutex> capture_lock(g_capture_pipeline_lock);
+	std::unique_lock<std::mutex> capture_lock(g_capture_pipeline_lock, std::try_to_lock);
+	if (!capture_lock.owns_lock())
+	{
+		capture_trace("REJECT", "capture-pipeline-busy");
+		return; // Skip this frame rather than blocking the game's present thread.
+	}
 
 	SceneTargetPairCandidate pair = {};
 	CameraTargetMatrixPair camera = {};
@@ -9626,6 +9662,17 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	ID3D12Resource *depth_source = pair.depth_resource.Get();
 	const D3D12_RESOURCE_DESC colour_desc = colour_source->GetDesc();
 	const D3D12_RESOURCE_DESC depth_desc = depth_source->GetDesc();
+	const D3D12_RESOURCE_DESC captured_colour_desc = g_capture_colour->GetDesc();
+	if (colour_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+		depth_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+		colour_desc.SampleDesc.Count != 1 || depth_desc.SampleDesc.Count != 1 ||
+		colour_desc.DepthOrArraySize != 1 || depth_desc.DepthOrArraySize != 1 ||
+		colour_desc.MipLevels != 1 || depth_desc.MipLevels != 1 ||
+		!capture_copy_desc_compatible(colour_desc, captured_colour_desc))
+	{
+		capture_trace("REJECT", "colour-or-depth-resource-shape-or-copy-format-unsupported");
+		return;
+	}
 	DXGI_FORMAT colour_format = readable(colour_desc.Format);
 	DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
 	switch (depth_desc.Format)
@@ -9670,6 +9717,11 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 			capture_trace("REJECT", "depth-capture-texture-allocation-failed");
 			return;
 		}
+	}
+	if (g_capture_depth == nullptr || !capture_copy_desc_compatible(depth_desc, g_capture_depth->GetDesc()))
+	{
+		capture_trace("REJECT", "depth-resource-copy-format-or-shape-unsupported");
+		return;
 	}
 
 	if (FAILED(g_capture_allocator->Reset()) || FAILED(g_capture_list->Reset(g_capture_allocator.Get(), nullptr)))
@@ -10470,7 +10522,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 		reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(capture_hud_draw_indirect);
 		reshade::register_event<reshade::addon_event::reset_command_list>(capture_hud_reset);
 		reshade::register_event<reshade::addon_event::destroy_command_list>(capture_hud_reset);
-		reshade::register_event<reshade::addon_event::execute_command_list>(capture_hud_execute);
+		// The finish event runs after successful queue submission, so the stored queue
+	// is known to own the already-recorded pre-HUD copy.
+	reshade::register_event<reshade::addon_event::finish_execute_command_list>(capture_hud_execute);
 		// D3D12/Vulkan barrier events reveal when a scene-sized target becomes
 		// shader-readable after rendering. D3D11 does not expose this signal.
 		reshade::register_event<reshade::addon_event::barrier>(ngx_capture::OnBarrier);
