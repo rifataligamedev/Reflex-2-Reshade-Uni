@@ -8,7 +8,8 @@ import sys
 import zlib
 
 # DXGI_FORMAT numeric values emitted by FrameWarp.
-R16G16B16A16_FLOAT, R10G10B10A2_UNORM = 10, 24
+R32G32B32A32_FLOAT, R16G16B16A16_FLOAT = 2, 10
+R16G16B16A16_UNORM, R10G10B10A2_UNORM = 11, 24
 R8G8B8A8_UNORM, R32_FLOAT, R16_UNORM, B8G8R8A8_UNORM = 28, 41, 56, 87
 
 
@@ -59,10 +60,17 @@ def colour_rgb(data, width, height, fmt):
             out[j] = ((v & 1023) * 255 + 511) // 1023
             out[j + 1] = (((v >> 10) & 1023) * 255 + 511) // 1023
             out[j + 2] = (((v >> 20) & 1023) * 255 + 511) // 1023
-    elif fmt == R16G16B16A16_FLOAT:
-        for i, rgba in enumerate(struct.iter_unpack("<4e", data)):
+    elif fmt in (R32G32B32A32_FLOAT, R16G16B16A16_FLOAT):
+        code = "<4f" if fmt == R32G32B32A32_FLOAT else "<4e"
+        for i, rgba in enumerate(struct.iter_unpack(code, data)):
             j = i * 3
             out[j:j + 3] = bytes((tone(rgba[0]), tone(rgba[1]), tone(rgba[2])))
+    elif fmt == R16G16B16A16_UNORM:
+        for i, rgba in enumerate(struct.iter_unpack("<4H", data)):
+            j = i * 3
+            out[j:j + 3] = bytes(((rgba[0] * 255 + 32767) // 65535,
+                                  (rgba[1] * 255 + 32767) // 65535,
+                                  (rgba[2] * 255 + 32767) // 65535))
     else:
         raise ValueError(f"unsupported colour DXGI_FORMAT {fmt}")
     return bytes(out)
@@ -107,34 +115,44 @@ def convert(folder):
     if w <= 0 or h <= 0:
         raise ValueError("invalid capture dimensions")
     colour_bpp = {R8G8B8A8_UNORM: 4, B8G8R8A8_UNORM: 4,
-                  R10G10B10A2_UNORM: 4, R16G16B16A16_FLOAT: 8}
+                  R10G10B10A2_UNORM: 4, R16G16B16A16_FLOAT: 8,
+                  R16G16B16A16_UNORM: 8, R32G32B32A32_FLOAT: 16}
     depth_bpp = {R32_FLOAT: 4, R16_UNORM: 2}
 
     if meta.get("colour_written", 0):
         fmt = meta["colour_format"]
-        data = raw_file(folder, "framewarp-capture-colour.raw", w, h,
-                        meta["colour_row_bytes"], colour_bpp[fmt])
-        write_png(folder / "framewarp-capture-colour.png", w, h, 3, colour_rgb(data, w, h, fmt))
-        print("Wrote framewarp-capture-colour.png")
+        if fmt not in colour_bpp:
+            print(f"Unsupported colour DXGI_FORMAT {fmt}; raw file left untouched.")
+        else:
+            data = raw_file(folder, "framewarp-capture-colour.raw", w, h,
+                            meta["colour_row_bytes"], colour_bpp[fmt])
+            write_png(folder / "framewarp-capture-colour.png", w, h, 3, colour_rgb(data, w, h, fmt))
+            print("Wrote framewarp-capture-colour.png")
     else:
         print("Colour data unavailable")
 
     if meta.get("depth_written", 0):
         fmt = meta["depth_format"]
-        data = raw_file(folder, "framewarp-capture-depth.raw", w, h,
-                        meta["depth_row_bytes"], depth_bpp[fmt])
-        pixels = depth_gray(data, w, h, fmt, bool(meta.get("depth_inverted", 0)))
-        write_png(folder / "framewarp-capture-depth.png", w, h, 1, pixels)
-        print("Wrote framewarp-capture-depth.png")
+        if fmt not in depth_bpp:
+            print(f"Unsupported depth DXGI_FORMAT {fmt}; raw file left untouched.")
+        else:
+            data = raw_file(folder, "framewarp-capture-depth.raw", w, h,
+                            meta["depth_row_bytes"], depth_bpp[fmt])
+            pixels = depth_gray(data, w, h, fmt, bool(meta.get("depth_inverted", 0)))
+            write_png(folder / "framewarp-capture-depth.png", w, h, 1, pixels)
+            print("Wrote framewarp-capture-depth.png")
     else:
         print("Depth data unavailable")
 
     if meta.get("ngx_output_included", 0) and meta.get("output_written", 0):
         fmt = meta["output_format"]
-        data = raw_file(folder, "framewarp-capture-output.raw", w, h,
-                        meta["output_row_bytes"], colour_bpp[fmt])
-        write_png(folder / "framewarp-capture-output.png", w, h, 3, colour_rgb(data, w, h, fmt))
-        print("Wrote framewarp-capture-output.png")
+        if fmt not in colour_bpp:
+            print(f"Unsupported NGX output DXGI_FORMAT {fmt}; raw file left untouched.")
+        else:
+            data = raw_file(folder, "framewarp-capture-output.raw", w, h,
+                            meta["output_row_bytes"], colour_bpp[fmt])
+            write_png(folder / "framewarp-capture-output.png", w, h, 3, colour_rgb(data, w, h, fmt))
+            print("Wrote framewarp-capture-output.png")
     else:
         print("No accepted NGX output in this dump")
     print(f"{w}x{h}; NGX accepted={bool(meta.get('ngx_accepted', 0))}; predicted camera={bool(meta.get('camera_predicted', 0))}")
