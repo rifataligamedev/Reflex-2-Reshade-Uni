@@ -9764,6 +9764,87 @@ static bool capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 	return evaluated;
 }
 
+static void capture_ui_layer_discovery(reshade::api::command_queue *queue, reshade::api::device *device,
+	reshade::api::swapchain *swapchain, uint64_t now)
+{
+	if (!g_capture_ui_discovery || queue == nullptr || device == nullptr || swapchain == nullptr)
+		return;
+	ID3D12Device *native_device = reinterpret_cast<ID3D12Device *>(device->get_native());
+	ID3D12CommandQueue *native_queue = reinterpret_cast<ID3D12CommandQueue *>(queue->get_native());
+	if (native_device == nullptr || native_queue == nullptr || queue->get_device() != device ||
+		native_queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
+		return;
+	const reshade::api::resource backbuffer_handle = swapchain->get_back_buffer(swapchain->get_current_back_buffer_index());
+	ID3D12Resource *native_backbuffer = reinterpret_cast<ID3D12Resource *>(backbuffer_handle.handle);
+	if (native_backbuffer == nullptr)
+		return;
+	ComPtr<ID3D12Device> backbuffer_device;
+	if (FAILED(native_backbuffer->GetDevice(IID_PPV_ARGS(&backbuffer_device))) || backbuffer_device.Get() != native_device)
+		return;
+	const D3D12_RESOURCE_DESC backbuffer_desc = native_backbuffer->GetDesc();
+	if (backbuffer_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+		return;
+
+	std::vector<std::pair<uint64_t, CaptureUiLayerQueue>> candidates;
+	{
+		std::lock_guard<std::mutex> lock(g_capture_hud_lock);
+		for (auto it = g_capture_ui_layer_queues.begin(); it != g_capture_ui_layer_queues.end();)
+		{
+			if (now < it->second.at_ms || now - it->second.at_ms > 1000)
+				it = g_capture_ui_layer_queues.erase(it);
+			else
+			{
+				candidates.emplace_back(it->first, it->second);
+				++it;
+			}
+		}
+	}
+	bool ui_candidate_found = false;
+	for (const auto &entry : candidates)
+	{
+		const uint64_t handle = entry.first;
+		const CaptureUiLayerQueue &observed = entry.second;
+		if (handle == backbuffer_handle.handle || observed.queue != reinterpret_cast<uint64_t>(queue->get_native()) ||
+			now < observed.at_ms || now - observed.at_ms > 250)
+			continue;
+		ID3D12Resource *resource = reinterpret_cast<ID3D12Resource *>(handle);
+		if (resource == nullptr) continue;
+		ComPtr<ID3D12Device> resource_device;
+		if (FAILED(resource->GetDevice(IID_PPV_ARGS(&resource_device))) || resource_device.Get() != native_device)
+			continue;
+		const D3D12_RESOURCE_DESC ui_desc = resource->GetDesc();
+		if (ui_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || ui_desc.Width != backbuffer_desc.Width ||
+			ui_desc.Height != backbuffer_desc.Height || ui_desc.DepthOrArraySize != 1 || ui_desc.MipLevels != 1 ||
+			ui_desc.SampleDesc.Count != 1 ||
+			(ui_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM && ui_desc.Format != DXGI_FORMAT_R8G8B8A8_TYPELESS &&
+			 ui_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && ui_desc.Format != DXGI_FORMAT_B8G8R8A8_TYPELESS &&
+			 ui_desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && ui_desc.Format != DXGI_FORMAT_R16G16B16A16_TYPELESS))
+			continue;
+		D3D12_FEATURE_DATA_FORMAT_SUPPORT ui_format_support = {};
+		ui_format_support.Format = ui_desc.Format;
+		if (FAILED(native_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &ui_format_support, sizeof(ui_format_support))) ||
+			(ui_format_support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) == 0)
+			continue;
+		uint32_t usage = 0;
+		if (!ngx_capture::GetResourceTracker().GetQueueResourceState(device, queue, handle, usage))
+			continue;
+		const uint32_t shader_read = static_cast<uint32_t>(reshade::api::resource_usage::shader_resource);
+		const uint32_t output_usage = static_cast<uint32_t>(reshade::api::resource_usage::render_target) |
+			static_cast<uint32_t>(reshade::api::resource_usage::depth_stencil_write);
+		if ((usage & shader_read) == 0 || (usage & output_usage) != 0)
+			continue;
+		char detail[192] = {};
+		_snprintf_s(detail, sizeof(detail), _TRUNCATE, "resource=0x%llX draws=%u format=%u %ux%u shader-readable; not yet passed to NGX",
+			static_cast<unsigned long long>(handle), observed.alpha_draws, static_cast<unsigned>(ui_desc.Format),
+			static_cast<unsigned>(ui_desc.Width), static_cast<unsigned>(ui_desc.Height));
+		capture_trace("UI_LAYER_CANDIDATE", detail);
+		ui_candidate_found = true;
+		break;
+	}
+	if (!ui_candidate_found)
+		capture_trace("UI_LAYER_REJECT", "no-recent-transparent-cleared-single-target-alpha-layer-in-shader-read-state");
+}
+
 static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api::device *device,
 	reshade::api::swapchain *swapchain)
 {
@@ -9779,6 +9860,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	const bool dump_marker = GetFileAttributesW(beside(L"framewarp-capture-dump.on").c_str()) != INVALID_FILE_ATTRIBUTES;
 	const bool scene_fallback_marker = GetFileAttributesW(beside(L"framewarp-capture-scene-fallback.on").c_str()) != INVALID_FILE_ATTRIBUTES;
 	if (!dump_marker) g_capture_dump_done = false;
+	capture_ui_layer_discovery(queue, device, swapchain, GetTickCount64());
 	if (g_capture_dump_pending && g_capture_fence != nullptr &&
 		g_capture_fence->GetCompletedValue() >= g_capture_sent)
 		flush_capture_dump();
@@ -9948,67 +10030,6 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	{
 		capture_trace("REJECT", "scene-target-resolution-does-not-match-present-backbuffer");
 		return;
-	}
-	if (g_capture_ui_discovery)
-	{
-		std::vector<std::pair<uint64_t, CaptureUiLayerQueue>> candidates;
-		{
-			std::lock_guard<std::mutex> lock(g_capture_hud_lock);
-			for (auto it = g_capture_ui_layer_queues.begin(); it != g_capture_ui_layer_queues.end();)
-			{
-				if (now < it->second.at_ms || now - it->second.at_ms > 1000)
-					it = g_capture_ui_layer_queues.erase(it);
-				else
-				{
-					candidates.emplace_back(it->first, it->second);
-					++it;
-				}
-			}
-		}
-		bool ui_candidate_found = false;
-		for (const auto &entry : candidates)
-		{
-			const uint64_t handle = entry.first;
-			const CaptureUiLayerQueue &observed = entry.second;
-			if (handle == pair.colour_handle || observed.queue != reinterpret_cast<uint64_t>(queue->get_native()) ||
-				now < observed.at_ms || now - observed.at_ms > 250)
-				continue;
-			ID3D12Resource *resource = reinterpret_cast<ID3D12Resource *>(handle);
-			if (resource == nullptr) continue;
-			ComPtr<ID3D12Device> resource_device;
-			if (FAILED(resource->GetDevice(IID_PPV_ARGS(&resource_device))) || resource_device.Get() != native_device)
-				continue;
-			const D3D12_RESOURCE_DESC ui_desc = resource->GetDesc();
-			if (ui_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || ui_desc.Width != backbuffer_desc.Width ||
-				ui_desc.Height != backbuffer_desc.Height || ui_desc.DepthOrArraySize != 1 || ui_desc.MipLevels != 1 ||
-				ui_desc.SampleDesc.Count != 1 ||
-				(ui_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM && ui_desc.Format != DXGI_FORMAT_R8G8B8A8_TYPELESS &&
-				 ui_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && ui_desc.Format != DXGI_FORMAT_B8G8R8A8_TYPELESS &&
-				 ui_desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && ui_desc.Format != DXGI_FORMAT_R16G16B16A16_TYPELESS))
-				continue;
-			D3D12_FEATURE_DATA_FORMAT_SUPPORT ui_format_support = {};
-			ui_format_support.Format = ui_desc.Format;
-			if (FAILED(native_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &ui_format_support, sizeof(ui_format_support))) ||
-				(ui_format_support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) == 0)
-				continue;
-			uint32_t usage = 0;
-			if (!ngx_capture::GetResourceTracker().GetQueueResourceState(device, queue, handle, usage))
-				continue;
-			const uint32_t shader_read = static_cast<uint32_t>(reshade::api::resource_usage::shader_resource);
-			const uint32_t output_usage = static_cast<uint32_t>(reshade::api::resource_usage::render_target) |
-				static_cast<uint32_t>(reshade::api::resource_usage::depth_stencil_write);
-			if ((usage & shader_read) == 0 || (usage & output_usage) != 0)
-				continue;
-			char detail[192] = {};
-			_snprintf_s(detail, sizeof(detail), _TRUNCATE, "resource=0x%llX draws=%u format=%u %ux%u shader-readable; not yet passed to NGX",
-				static_cast<unsigned long long>(handle), observed.alpha_draws, static_cast<unsigned>(ui_desc.Format),
-				static_cast<unsigned>(ui_desc.Width), static_cast<unsigned>(ui_desc.Height));
-			capture_trace("UI_LAYER_CANDIDATE", detail);
-			ui_candidate_found = true;
-			break;
-		}
-		if (!ui_candidate_found)
-			capture_trace("UI_LAYER_REJECT", "no-recent-transparent-cleared-single-target-alpha-layer-in-shader-read-state");
 	}
 	bool scene_queue_matches = false;
 	if (!hudless_ready && dump_marker && scene_fallback_marker && pair.colour_handle != backbuffer_handle.handle)
