@@ -8101,6 +8101,7 @@ static bool g_capture_dump_include_output = false;
 static bool g_capture_dump_depth_inverted = false;
 static bool g_capture_dump_predicted = false;
 static bool g_capture_dump_ngx_accepted = false;
+static bool g_capture_dump_scene_fallback = false;
 static uint64_t g_capture_dump_at_ms = 0;
 static void flush_capture_dump();
 static std::unordered_set<uint64_t> g_camera_target_correlations;
@@ -8541,6 +8542,7 @@ static void on_destroy_camera_device(reshade::api::device *device)
 		g_capture_dump_pending = false;
 		g_capture_dump_done = false;
 		g_capture_dump_include_output = false;
+		g_capture_dump_scene_fallback = false;
 		g_capture_hudless_valid.store(false, std::memory_order_release);
 		g_capture_hudless_claimed.store(false, std::memory_order_release);
 		g_capture_hudless_list.store(0, std::memory_order_release);
@@ -9461,7 +9463,7 @@ static void flush_capture_dump()
 	const int length = _snprintf_s(metadata, sizeof(metadata), _TRUNCATE,
 		"width=%llu\nheight=%u\ncolour_format=%u\ncolour_row_bytes=%llu\ndepth_format=%u\ndepth_row_bytes=%llu\n"
 		"output_format=%u\noutput_row_bytes=%llu\nngx_output_included=%u\nngx_accepted=%u\n"
-		"depth_inverted=%u\ncamera_predicted=%u\ncapture_time_ms=%llu\n"
+		"scene_fallback_unverified=%u\ndepth_inverted=%u\ncamera_predicted=%u\ncapture_time_ms=%llu\n"
 		"colour_written=%u\ndepth_written=%u\noutput_written=%u\n",
 		static_cast<unsigned long long>(g_capture_dump_colour.width), g_capture_dump_colour.height,
 		static_cast<unsigned>(g_capture_dump_colour.format), static_cast<unsigned long long>(g_capture_dump_colour.row_bytes),
@@ -9469,7 +9471,7 @@ static void flush_capture_dump()
 		g_capture_dump_include_output ? static_cast<unsigned>(g_capture_dump_output.format) : 0u,
 		g_capture_dump_include_output ? static_cast<unsigned long long>(g_capture_dump_output.row_bytes) : 0ull,
 		g_capture_dump_include_output ? 1u : 0u, g_capture_dump_ngx_accepted ? 1u : 0u,
-		g_capture_dump_depth_inverted ? 1u : 0u, g_capture_dump_predicted ? 1u : 0u,
+		g_capture_dump_scene_fallback ? 1u : 0u, g_capture_dump_depth_inverted ? 1u : 0u, g_capture_dump_predicted ? 1u : 0u,
 		static_cast<unsigned long long>(g_capture_dump_at_ms), colour_ok ? 1u : 0u, depth_ok ? 1u : 0u, output_written ? 1u : 0u);
 	bool metadata_ok = false;
 	if (length > 0)
@@ -9626,6 +9628,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		return; // Skip this frame rather than blocking the game's present thread.
 	}
 	const bool dump_marker = GetFileAttributesW(beside(L"framewarp-capture-dump.on").c_str()) != INVALID_FILE_ATTRIBUTES;
+	const bool scene_fallback_marker = GetFileAttributesW(beside(L"framewarp-capture-scene-fallback.on").c_str()) != INVALID_FILE_ATTRIBUTES;
 	if (!dump_marker) g_capture_dump_done = false;
 	if (g_capture_dump_pending && g_capture_fence != nullptr &&
 		g_capture_fence->GetCompletedValue() >= g_capture_sent)
@@ -9663,15 +9666,11 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		capture_trace("REJECT", "no-fresh-native-colour-depth-pair");
 		return;
 	}
-	if (!g_capture_hudless_valid.load(std::memory_order_acquire) ||
-		g_capture_hudless_queue.load(std::memory_order_acquire) != reinterpret_cast<uint64_t>(queue->get_native()) ||
-		g_capture_hudless_source.load(std::memory_order_acquire) != pair.colour_handle ||
-		now < g_capture_hudless_at_ms.load(std::memory_order_acquire) ||
-		now - g_capture_hudless_at_ms.load(std::memory_order_acquire) > 250)
-	{
-		capture_trace("REJECT", "hudless-copy-missing-stale-or-wrong-queue");
-		return;
-	}
+	const bool hudless_ready = g_capture_hudless_valid.load(std::memory_order_acquire) &&
+		g_capture_hudless_queue.load(std::memory_order_acquire) == reinterpret_cast<uint64_t>(queue->get_native()) &&
+		g_capture_hudless_source.load(std::memory_order_acquire) == pair.colour_handle &&
+		now >= g_capture_hudless_at_ms.load(std::memory_order_acquire) &&
+		now - g_capture_hudless_at_ms.load(std::memory_order_acquire) <= 250;
 	if (!camera.has_view || !camera.has_projection || !camera.view_input_snapshot_stable ||
 		camera.view_buffer != pair.view_buffer || camera.projection_buffer != pair.projection_buffer ||
 		now < camera.view_updated_at_ms || now - camera.view_updated_at_ms > 250 ||
@@ -9795,6 +9794,23 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		capture_trace("REJECT", "scene-target-resolution-does-not-match-present-backbuffer");
 		return;
 	}
+	const bool scene_fallback = !hudless_ready && scene_fallback_marker &&
+		pair.colour_handle != backbuffer_handle.handle;
+	D3D12_RESOURCE_STATES colour_state = REST;
+	if (!hudless_ready && !scene_fallback)
+	{
+		capture_trace("REJECT", "hudless-copy-missing-stale-or-wrong-queue");
+		return;
+	}
+	if (scene_fallback)
+	{
+		if (!capture_native_state(pair.colour_access, colour_state))
+		{
+			capture_trace("REJECT", "scene-fallback-colour-state-unknown-or-unsupported");
+			return;
+		}
+		capture_trace("SCENE_FALLBACK", "non-backbuffer scene target; HUD separation is unverified");
+	}
 
 	if (g_capture_device.Get() != native_device)
 	{
@@ -9810,6 +9826,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		g_capture_dump_pending = false;
 		g_capture_dump_done = false;
 		g_capture_dump_include_output = false;
+		g_capture_dump_scene_fallback = false;
 		g_capture_hudless_valid.store(false, std::memory_order_release);
 		g_capture_hudless_source.store(0, std::memory_order_release);
 		g_capture_hudless_at_ms.store(0, std::memory_order_release);
@@ -9856,13 +9873,13 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	ID3D12Resource *depth_source = pair.depth_resource.Get();
 	const D3D12_RESOURCE_DESC colour_desc = colour_source->GetDesc();
 	const D3D12_RESOURCE_DESC depth_desc = depth_source->GetDesc();
-	const D3D12_RESOURCE_DESC captured_colour_desc = g_capture_colour->GetDesc();
+	const D3D12_RESOURCE_DESC captured_colour_desc = g_capture_colour != nullptr ? g_capture_colour->GetDesc() : D3D12_RESOURCE_DESC{};
 	if (colour_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
 		depth_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
 		colour_desc.SampleDesc.Count != 1 || depth_desc.SampleDesc.Count != 1 ||
 		colour_desc.DepthOrArraySize != 1 || depth_desc.DepthOrArraySize != 1 ||
 		colour_desc.MipLevels != 1 || depth_desc.MipLevels != 1 ||
-		!framewarp_capture::copy_desc_compatible(colour_desc, captured_colour_desc))
+		(g_capture_colour != nullptr && !framewarp_capture::copy_desc_compatible(colour_desc, captured_colour_desc)))
 	{
 		capture_trace("REJECT", "colour-or-depth-resource-shape-or-copy-format-unsupported");
 		return;
@@ -9893,9 +9910,18 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		g_capture_colour->GetDesc().Format != colour_format;
 	if (colour_mismatch)
 	{
-		capture_trace("REJECT", "pre-hud-colour-copy-missing-or-format-mismatch");
-		g_capture_hudless_valid.store(false, std::memory_order_release);
-		return;
+		if (!scene_fallback)
+		{
+			capture_trace("REJECT", "pre-hud-colour-copy-missing-or-format-mismatch");
+			g_capture_hudless_valid.store(false, std::memory_order_release);
+			return;
+		}
+		g_capture_colour = make_capture_texture(native_device, colour_format, colour_desc.Width, colour_desc.Height);
+		if (!g_capture_colour)
+		{
+			capture_trace("REJECT", "scene-fallback-colour-allocation-failed");
+			return;
+		}
 	}
 	const bool depth_resize = g_capture_depth == nullptr ||
 		g_capture_depth->GetDesc().Width != depth_desc.Width ||
@@ -9920,6 +9946,12 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 
 	if (FAILED(g_capture_allocator->Reset()) || FAILED(g_capture_list->Reset(g_capture_allocator.Get(), nullptr)))
 		return;
+	if (scene_fallback && !copy_capture_texture(g_capture_list.Get(), colour_source, g_capture_colour.Get(), colour_state))
+	{
+		capture_trace("REJECT", "scene-fallback-colour-gpu-copy-failed");
+		g_capture_failed = true;
+		return;
+	}
 	if (!copy_capture_texture(g_capture_list.Get(), depth_source, g_capture_depth.Get(), depth_state))
 	{
 		capture_trace("REJECT", "depth-gpu-copy-failed");
@@ -9958,6 +9990,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		g_capture_dump_depth_inverted = depth_inverted;
 		g_capture_dump_predicted = target_view != camera.view;
 		g_capture_dump_ngx_accepted = ngx_accepted;
+		g_capture_dump_scene_fallback = scene_fallback;
 		g_capture_dump_at_ms = GetTickCount64();
 	}
 	char accepted[192] = {};
