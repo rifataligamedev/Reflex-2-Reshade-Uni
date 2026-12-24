@@ -8482,6 +8482,7 @@ static void on_destroy_camera_buffer(reshade::api::device *device, reshade::api:
 	g_camera_buffer_scan_times.erase(key);
 	g_camera_matrix_candidates.erase(key);
 	g_camera_target_matrix_pairs.erase(key);
+	g_camera_mouse_calibration.erase(key);
 	g_scene_target_pairs.erase(key);
 	for (auto it = g_scene_target_pairs.begin(); it != g_scene_target_pairs.end();)
 		if (it->first.device == device && it->second.depth_handle == resource.handle)
@@ -8527,6 +8528,8 @@ static void on_destroy_camera_device(reshade::api::device *device)
 		if (it->first.device == device) it = g_camera_matrix_candidates.erase(it); else ++it;
 	for (auto it = g_camera_target_matrix_pairs.begin(); it != g_camera_target_matrix_pairs.end();)
 		if (it->first.device == device) it = g_camera_target_matrix_pairs.erase(it); else ++it;
+	for (auto it = g_camera_mouse_calibration.begin(); it != g_camera_mouse_calibration.end();)
+		if (it->first.device == device) it = g_camera_mouse_calibration.erase(it); else ++it;
 	for (auto it = g_scene_target_pairs.begin(); it != g_scene_target_pairs.end();)
 		if (it->first.device == device) it = g_scene_target_pairs.erase(it); else ++it;
 }
