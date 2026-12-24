@@ -80,6 +80,12 @@ namespace ngx_capture
 		uint64_t view_handle = 0;
 	};
 
+	struct TableShaderResourceEntry
+	{
+		uint64_t resource_handle = 0;
+		uint64_t view_handle = 0;
+	};
+
 	class ResourceTracker
 	{
 		struct ResourceKey
@@ -125,6 +131,10 @@ namespace ngx_capture
 		                                     const reshade::api::descriptor_table_update *updates);
 		void CopyConstantBufferDescriptors(reshade::api::device *device, uint32_t count,
 		                                   const reshade::api::descriptor_table_copy *copies);
+		void UpdateShaderResourceDescriptors(reshade::api::device *device, uint32_t count,
+		                                     const reshade::api::descriptor_table_update *updates);
+		void CopyShaderResourceDescriptors(reshade::api::device *device, uint32_t count,
+		                                   const reshade::api::descriptor_table_copy *copies);
 		void BindDescriptorTables(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
 		                          reshade::api::pipeline_layout layout, uint32_t first, uint32_t count,
 		                          const reshade::api::descriptor_table *tables,
@@ -146,6 +156,7 @@ namespace ngx_capture
 		std::unordered_map<ResourceKey, ResourceInfo, ResourceKeyHash> resources_;
 		std::unordered_map<ResourceKey, ResourceViewInfo, ResourceKeyHash> views_;
 		std::unordered_map<ResourceKey, std::unordered_map<uint64_t, uint64_t>, ResourceKeyHash> descriptor_table_constant_buffers_;
+		std::unordered_map<ResourceKey, std::unordered_map<uint64_t, TableShaderResourceEntry>, ResourceKeyHash> descriptor_table_shader_resources_;
 		std::unordered_map<uint64_t, CommandTargets> command_targets_;
 		std::unordered_map<uint64_t, reshade::api::device *> command_owners_;
 		// Explicit resource states are command-list-local: different lists can be
