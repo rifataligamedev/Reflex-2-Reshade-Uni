@@ -8059,6 +8059,26 @@ static bool camera_projection_matrix_shape(const float *m, bool transposed)
 	return std::fabs(std::fabs(perspective) - 1.0f) < 0.20f;
 }
 
+ // Convert candidate storage into the row-major, row-vector convention used
+ // by Latewarp. Shape checks alone are not enough to trust a matrix, so the
+ // normalized result is checked again before it is retained for pairing.
+static bool normalize_camera_matrix(const float *source, bool transposed, bool projection, float out[16])
+{
+	if (source == nullptr)
+		return false;
+	if (transposed)
+	{
+		for (int row = 0; row < 4; ++row)
+			for (int column = 0; column < 4; ++column)
+				out[row * 4 + column] = source[column * 4 + row];
+	}
+	else
+		memcpy(out, source, sizeof(float) * 16);
+
+	return projection ? camera_projection_matrix_shape(out, false) :
+		camera_view_matrix_shape(out, false);
+}
+
 static void scan_camera_matrix_data(const void *values, uint64_t byte_size,
 	uint64_t source_id, uint64_t source_byte_offset, uint32_t stages, const char *source_label,
 	reshade::api::device *source_device = nullptr, uint64_t source_buffer_handle = 0)
@@ -8324,23 +8344,23 @@ namespace ngx_capture
 							continue;
 						const CameraMatrixCandidate &matrix = candidate->second;
 						if (matrix.has_view && now >= matrix.view_updated_at_ms &&
-							now - matrix.view_updated_at_ms <= 2000 &&
-							(!pair.has_view || matrix.view_updated_at_ms > pair.view_updated_at_ms))
+							now - matrix.view_updated_at_ms <= 250 &&
+							(!pair.has_view || matrix.view_updated_at_ms > pair.view_updated_at_ms) &&
+							normalize_camera_matrix(matrix.view, matrix.view_transposed, false, pair.view))
 						{
-							memcpy(pair.view, matrix.view, sizeof(pair.view));
 							pair.has_view = true;
-							pair.view_transposed = matrix.view_transposed;
+							pair.view_transposed = false;
 							pair.view_buffer = buffer.first;
 							pair.view_offset = matrix.view_offset;
 							pair.view_updated_at_ms = matrix.view_updated_at_ms;
 						}
 						if (matrix.has_projection && now >= matrix.projection_updated_at_ms &&
 							now - matrix.projection_updated_at_ms <= 10000 &&
-							(!pair.has_projection || matrix.projection_updated_at_ms > pair.projection_updated_at_ms))
+							(!pair.has_projection || matrix.projection_updated_at_ms > pair.projection_updated_at_ms) &&
+							normalize_camera_matrix(matrix.projection, matrix.projection_transposed, true, pair.projection))
 						{
-							memcpy(pair.projection, matrix.projection, sizeof(pair.projection));
 							pair.has_projection = true;
-							pair.projection_transposed = matrix.projection_transposed;
+							pair.projection_transposed = false;
 							pair.projection_buffer = buffer.first;
 							pair.projection_offset = matrix.projection_offset;
 							pair.projection_updated_at_ms = matrix.projection_updated_at_ms;
@@ -8369,12 +8389,11 @@ namespace ngx_capture
 						{
 							char message[400] = {};
 							snprintf(message, sizeof(message),
-								"Frame Warp: paired view/projection candidates for colour target 0x%llX (view CB 0x%llX, projection CB 0x%llX; view %s, projection %s); values retained, but camera convention and frame timing remain unverified",
+								"Frame Warp: paired normalized view/projection candidates for colour target 0x%llX (view CB 0x%llX, projection CB 0x%llX); view refreshed within 250 ms, projection within 10 s; camera semantics remain unverified",
 								static_cast<unsigned long long>(observation.target_handle),
 								static_cast<unsigned long long>(pair.view_buffer),
 								static_cast<unsigned long long>(pair.projection_buffer),
-								pair.view_transposed ? "transposed" : "row-major",
-								pair.projection_transposed ? "transposed" : "row-major");
+								"row-major", "row-major");
 							messages.emplace_back(message);
 						}
 					}
