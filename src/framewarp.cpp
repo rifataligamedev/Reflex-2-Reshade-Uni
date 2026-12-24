@@ -7631,6 +7631,10 @@ static void hudlook_pipeline(reshade::api::device *, reshade::api::pipeline_layo
 			info.src_alpha = static_cast<uint8_t>(blend.source_alpha_blend_factor[0]);
 			info.dst_alpha = static_cast<uint8_t>(blend.dest_alpha_blend_factor[0]);
 			info.op_alpha = static_cast<uint8_t>(blend.alpha_blend_op[0]);
+			info.op = static_cast<uint8_t>(blend.color_blend_op[0]);
+			info.src_alpha = static_cast<uint8_t>(blend.source_alpha_blend_factor[0]);
+			info.dst_alpha = static_cast<uint8_t>(blend.dest_alpha_blend_factor[0]);
+			info.op_alpha = static_cast<uint8_t>(blend.alpha_blend_op[0]);
 			info.mask = blend.render_target_write_mask[0];
 			drawn = true;
 		}
@@ -9163,6 +9167,10 @@ static void capture_hud_pipeline(reshade::api::device *, reshade::api::pipeline_
 			info.blend = blend.blend_enable[0];
 			info.src = static_cast<uint8_t>(blend.source_color_blend_factor[0]);
 			info.dst = static_cast<uint8_t>(blend.dest_color_blend_factor[0]);
+			info.op = static_cast<uint8_t>(blend.color_blend_op[0]);
+			info.src_alpha = static_cast<uint8_t>(blend.source_alpha_blend_factor[0]);
+			info.dst_alpha = static_cast<uint8_t>(blend.dest_alpha_blend_factor[0]);
+			info.op_alpha = static_cast<uint8_t>(blend.alpha_blend_op[0]);
 		}
 		else if (one.type == reshade::api::pipeline_subobject_type::depth_stencil_state)
 		{
@@ -9208,6 +9216,15 @@ static bool capture_hud_begin_pass(reshade::api::command_list *list, uint32_t co
 		state.in_render_pass = true;
 		state.target_count = count;
 		state.has_depth_target = depth_target != nullptr && depth_target->view.handle != 0;
+		if (g_capture_ui_discovery)
+		{
+			const bool full_clear = count == 1 && targets != nullptr &&
+				targets[0].load_op == reshade::api::render_pass_load_op::clear;
+			const float *clear = full_clear ? targets[0].clear_color : nullptr;
+			const bool transparent = clear != nullptr && std::fabs(clear[0]) <= 1.0e-5f &&
+				std::fabs(clear[1]) <= 1.0e-5f && std::fabs(clear[2]) <= 1.0e-5f && std::fabs(clear[3]) <= 1.0e-5f;
+			ui_layer_candidate::observe_clear(state.ui_layer, state.target, full_clear, transparent);
+		}
 	}
 	return false;
 }
@@ -9330,11 +9347,17 @@ static bool capture_hud_observe_draw(reshade::api::command_list *list)
 		 pipeline.dst == static_cast<uint8_t>(reshade::api::blend_factor::zero));
 	// A HUD candidate must blend over the scene without depth testing. Treat
 	// depth-tested translucent geometry as scene content, not as the HUD edge.
+	const bool colour_alpha_blend =
+		(pipeline.src == static_cast<uint8_t>(reshade::api::blend_factor::source_alpha) ||
+		 pipeline.src == static_cast<uint8_t>(reshade::api::blend_factor::one)) &&
+		pipeline.dst == static_cast<uint8_t>(reshade::api::blend_factor::one_minus_source_alpha) &&
+		pipeline.op == static_cast<uint8_t>(reshade::api::blend_op::add);
+	const bool alpha_channel_blend =
+		pipeline.src_alpha == static_cast<uint8_t>(reshade::api::blend_factor::one) &&
+		pipeline.dst_alpha == static_cast<uint8_t>(reshade::api::blend_factor::one_minus_source_alpha) &&
+		pipeline.op_alpha == static_cast<uint8_t>(reshade::api::blend_op::add);
 	const bool alpha_blend = pipeline.blend && pipeline.depth_state_known && !pipeline.depth &&
-		((pipeline.src == static_cast<uint8_t>(reshade::api::blend_factor::source_alpha) &&
-		  pipeline.dst == static_cast<uint8_t>(reshade::api::blend_factor::one_minus_source_alpha)) ||
-		 (pipeline.src == static_cast<uint8_t>(reshade::api::blend_factor::one) &&
-		  pipeline.dst == static_cast<uint8_t>(reshade::api::blend_factor::one_minus_source_alpha)));
+		colour_alpha_blend && alpha_channel_blend;
 	if (g_capture_ui_discovery)
 	{
 		std::lock_guard<std::mutex> lock(g_capture_hud_lock);
@@ -9979,7 +10002,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 			char detail[192] = {};
 			_snprintf_s(detail, sizeof(detail), _TRUNCATE, "resource=0x%llX draws=%u format=%u %ux%u shader-readable; not yet passed to NGX",
 				static_cast<unsigned long long>(handle), observed.alpha_draws, static_cast<unsigned>(ui_desc.Format),
-				static_cast<unsigned>(ui_desc.Width), ui_desc.Height);
+				static_cast<unsigned>(ui_desc.Width), static_cast<unsigned>(ui_desc.Height));
 			capture_trace("UI_LAYER_CANDIDATE", detail);
 			ui_candidate_found = true;
 			break;
