@@ -98,12 +98,8 @@ static void test_hud_capture_pattern()
     assert(state.step == 1 && state.scene_pipeline == 11);
     assert(hud_capture_pattern::observe(state, false, true, 22) == Action::CaptureBeforeHud);
     assert(state.step == 2);
-    // A different later overwrite does not invalidate the scene/HUD separation.
-    assert(hud_capture_pattern::observe(state, true, false, 33) == Action::None);
-    assert(state.step == 2);
-    // The same pipeline that produced the scene can be a later post-process pass:
-    // in that case the earlier copy is no longer a trustworthy HUD-less image.
-    assert(hud_capture_pattern::observe(state, true, false, 11) == Action::InvalidateCapture);
+    // Any later overwrite may be a post-process pass, so the earlier copy is no longer trustworthy.
+    assert(hud_capture_pattern::observe(state, true, false, 33) == Action::InvalidateCapture);
     assert(state.step == 3);
     assert(hud_capture_pattern::observe(state, false, true, 44) == Action::None);
     assert(state.step == 3);
