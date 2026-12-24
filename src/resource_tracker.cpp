@@ -314,8 +314,8 @@ namespace ngx_capture
 
 			const uint64_t aspect_a = static_cast<uint64_t>(info.width) * output_height;
 			const uint64_t aspect_b = static_cast<uint64_t>(info.height) * output_width;
-			const uint64_t aspect_high = std::max(aspect_a, aspect_b);
-			const uint64_t aspect_low = std::min(aspect_a, aspect_b);
+			const uint64_t aspect_high = aspect_a > aspect_b ? aspect_a : aspect_b;
+			const uint64_t aspect_low = aspect_a < aspect_b ? aspect_a : aspect_b;
 			if (aspect_high == 0 || (aspect_high - aspect_low) * 100 > aspect_high * 5)
 				continue;
 
