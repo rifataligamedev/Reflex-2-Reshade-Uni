@@ -1,5 +1,6 @@
 #include "latewarp.h"
 #include "hud_capture_pattern.h"
+#include "camera_prediction.h"
 #include <cassert>
 #include <cmath>
 #include <cstdarg>
@@ -90,6 +91,29 @@ static void assert_image_projection_consistency(const float *target_view, const 
 	}
 }
 
+static void test_camera_prediction_rotation()
+{
+	float view[16] = {};
+	identity(view);
+	view[12] = 2.0f;
+	view[13] = 3.0f;
+	view[14] = -4.0f;
+	const double quarter_turn[3] = { 0.0, 0.0, 1.5707963267948966 };
+	float predicted[16] = {};
+	assert(apply_camera_rotation_delta(view, quarter_turn, predicted));
+	assert(std::fabs(predicted[0]) < 1.0e-5f);
+	assert(std::fabs(predicted[1] + 1.0f) < 1.0e-5f);
+	assert(std::fabs(predicted[4] - 1.0f) < 1.0e-5f);
+	assert(std::fabs(predicted[5]) < 1.0e-5f);
+	// The translation row rotates with the basis, preserving the camera position.
+	assert(std::fabs(predicted[12] - 3.0f) < 1.0e-5f);
+	assert(std::fabs(predicted[13] + 2.0f) < 1.0e-5f);
+	assert(std::fabs(predicted[14] + 4.0f) < 1.0e-5f);
+
+	const double excessive[3] = { 0.6, 0.0, 0.0 };
+	assert(!apply_camera_rotation_delta(view, excessive, predicted));
+}
+
 static void test_hud_capture_pattern()
 {
     using hud_capture_pattern::Action;
@@ -164,6 +188,6 @@ int main()
 	make_perspective(rendered_projection, 1.1f, 1.55f, 0.1f, 100.0f);
 	assert_image_projection_consistency(target_view, target_projection, rendered_view, rendered_projection);
 
-	puts("PASS HUD capture pattern and NGX camera matrices: identity, translation, inverse, and synthetic clip/image reprojection");
+	puts("PASS HUD capture, calibrated camera rotation, and NGX matrix reprojection");
 	return 0;
 }
