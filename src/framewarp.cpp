@@ -8122,8 +8122,7 @@ static void on_unmap_camera_buffer(reshade::api::device *device, reshade::api::r
 	if (mapped.data != nullptr && mapped.size >= 64 && should_scan_camera_buffer(device, resource))
 	{
 		const uint8_t *bytes = static_cast<const uint8_t *>(mapped.data) + mapped.offset;
-		const uint64_t source_id = resource.handle ^ reinterpret_cast<uint64_t>(device);
-		scan_camera_matrix_data(bytes, mapped.size, source_id, mapped.offset, 0, "mapped constant buffer");
+		scan_camera_matrix_data(bytes, mapped.size, resource.handle, mapped.offset, 0, "mapped constant buffer");
 	}
 }
 
@@ -8139,8 +8138,7 @@ static bool on_update_camera_buffer(reshade::api::device *device, const void *da
 			const uint64_t available = buffer_size - dest_offset;
 			if (size == 0 || size > available)
 				size = available;
-			const uint64_t source_id = dest.handle ^ reinterpret_cast<uint64_t>(device);
-			scan_camera_matrix_data(data, size, source_id, dest_offset, 0, "updated constant buffer");
+			scan_camera_matrix_data(data, size, dest.handle, dest_offset, 0, "updated constant buffer");
 		}
 	}
 	return false;
@@ -8875,6 +8873,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 		reshade::register_event<reshade::addon_event::barrier>(ngx_capture::OnBarrier);
 		reshade::register_event<reshade::addon_event::draw>(ngx_capture::OnDraw);
 		reshade::register_event<reshade::addon_event::push_constants>(on_push_constants);
+		reshade::register_event<reshade::addon_event::push_descriptors>(ngx_capture::OnPushDescriptors);
 		reshade::register_event<reshade::addon_event::map_buffer_region>(on_map_camera_buffer);
 		reshade::register_event<reshade::addon_event::unmap_buffer_region>(on_unmap_camera_buffer);
 		reshade::register_event<reshade::addon_event::update_buffer_region>(on_update_camera_buffer);
