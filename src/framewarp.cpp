@@ -9171,7 +9171,7 @@ static bool capture_hudless_colour(reshade::api::command_list *list, uint64_t ta
 	g_capture_hudless_valid.store(true, std::memory_order_release);
 	return true;
 }
-static bool capture_hud_draw(reshade::api::command_list *list)
+static bool capture_hud_observe_draw(reshade::api::command_list *list)
 {
 	if (!g_capture_discovery || list == nullptr) return false;
 	void *native = reinterpret_cast<void *>(list->get_native());
@@ -9218,16 +9218,16 @@ static bool capture_hud_draw(reshade::api::command_list *list)
 }
 static bool capture_hud_draw(reshade::api::command_list *list, uint32_t, uint32_t, uint32_t, uint32_t)
 {
-	return capture_hud_draw(list);
+	return capture_hud_observe_draw(list);
 }
 static bool capture_hud_draw_indexed(reshade::api::command_list *list, uint32_t, uint32_t, uint32_t, int32_t, uint32_t)
 {
-	return capture_hud_draw(list);
+	return capture_hud_observe_draw(list);
 }
 static bool capture_hud_draw_indirect(reshade::api::command_list *list, reshade::api::indirect_command,
 	reshade::api::resource, uint64_t, uint32_t, uint32_t)
 {
-	return capture_hud_draw(list);
+	return capture_hud_observe_draw(list);
 }
 
 // Capture the selected pair on the game's own direct queue. Copies stay on
