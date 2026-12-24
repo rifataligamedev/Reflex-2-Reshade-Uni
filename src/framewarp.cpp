@@ -9213,6 +9213,12 @@ static bool capture_hudless_colour(reshade::api::command_list *list, uint64_t ta
 		return false;
 	std::unique_lock<std::mutex> capture_lock(g_capture_pipeline_lock, std::try_to_lock);
 	if (!capture_lock.owns_lock()) return false; // Never stall a game draw callback behind present-time NGX work.
+	const bool dump_requested = GetFileAttributesW(beside(L"framewarp-capture-dump.on").c_str()) != INVALID_FILE_ATTRIBUTES;
+	const uint64_t capture_now = GetTickCount64();
+	if (!dump_requested && (g_capture_ngx_probe_done ||
+		(g_capture_ngx_probe_last_attempt_ms != 0 && capture_now >= g_capture_ngx_probe_last_attempt_ms &&
+		 capture_now - g_capture_ngx_probe_last_attempt_ms < 1000)))
+		return false; // No repeated per-frame copy after probe success or during retry backoff.
 	ID3D12Device *device = reinterpret_cast<ID3D12Device *>(list->get_device()->get_native());
 	ID3D12GraphicsCommandList *native_list = reinterpret_cast<ID3D12GraphicsCommandList *>(list->get_native());
 	if (device == nullptr || native_list == nullptr || native_list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
@@ -9676,6 +9682,11 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	if (g_capture_dump_pending && g_capture_fence != nullptr &&
 		g_capture_fence->GetCompletedValue() >= g_capture_sent)
 		flush_capture_dump();
+	const uint64_t capture_now = GetTickCount64();
+	if (!dump_marker && (g_capture_ngx_probe_done ||
+		(g_capture_ngx_probe_last_attempt_ms != 0 && capture_now >= g_capture_ngx_probe_last_attempt_ms &&
+		 capture_now - g_capture_ngx_probe_last_attempt_ms < 1000)))
+		return; // Keep the successful probe and failed-probe retry path off the per-frame hot path.
 
 	SceneTargetPairCandidate pair = {};
 	CameraTargetMatrixPair camera = {};
@@ -9838,7 +9849,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		return;
 	}
 	bool scene_queue_matches = false;
-	if (!hudless_ready && scene_fallback_marker && pair.colour_handle != backbuffer_handle.handle)
+	if (!hudless_ready && dump_marker && scene_fallback_marker && pair.colour_handle != backbuffer_handle.handle)
 	{
 		std::lock_guard<std::mutex> lock(g_capture_hud_lock);
 		const auto found = g_capture_target_queues.find(pair.colour_handle);
@@ -9846,7 +9857,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 			found->second.queue == reinterpret_cast<uint64_t>(queue->get_native()) &&
 			now >= found->second.at_ms && now - found->second.at_ms <= 250;
 	}
-	const bool scene_fallback = !hudless_ready && scene_fallback_marker &&
+	const bool scene_fallback = !hudless_ready && dump_marker && scene_fallback_marker &&
 		pair.colour_handle != backbuffer_handle.handle && scene_queue_matches;
 	D3D12_RESOURCE_STATES colour_state = REST;
 	if (!hudless_ready && !scene_fallback)
