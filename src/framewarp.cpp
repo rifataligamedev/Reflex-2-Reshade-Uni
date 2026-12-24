@@ -97,6 +97,7 @@
 #include <vector>
 
 #include "latewarp.h"
+#include "hud_capture_pattern.h"
 #include "resource_tracker.hpp"
 #include "base_cap.h"
 #include "pc_latency.h"
@@ -8055,8 +8056,14 @@ static ComPtr<ID3D12Device> g_capture_device;
 static ComPtr<ID3D12CommandAllocator> g_capture_allocator;
 static ComPtr<ID3D12GraphicsCommandList> g_capture_list;
 static ComPtr<ID3D12Fence> g_capture_fence;
-static ComPtr<ID3D12Resource> g_capture_colour;
+static ComPtr<ID3D12Resource> g_capture_colour; // Pre-HUD scene copy.
 static ComPtr<ID3D12Resource> g_capture_depth;
+static std::atomic<uint64_t> g_capture_hudless_source{0};
+static std::atomic<uint64_t> g_capture_hudless_at_ms{0};
+static std::atomic<bool> g_capture_hudless_valid{false};
+struct CaptureHudListState { uint64_t pipeline = 0, target = 0; bool in_render_pass = false; hud_capture_pattern::State pattern{}; };
+static std::mutex g_capture_hud_lock;
+static std::unordered_map<void *, CaptureHudListState> g_capture_hud_lists;
 static ComPtr<ID3D12Resource> g_capture_output;
 // Persistent upload buffer for NGX's GPU-read Latewarp.MatrixBuffer path.
 static ComPtr<ID3D12Resource> g_capture_matrix_buffer;
@@ -8483,6 +8490,9 @@ static void on_destroy_camera_device(reshade::api::device *device)
 	if (g_capture_device.Get() == reinterpret_cast<ID3D12Device *>(device->get_native()))
 	{
 		g_capture_colour.Reset();
+		g_capture_hudless_valid.store(false, std::memory_order_release);
+		g_capture_hudless_source.store(0, std::memory_order_release);
+		g_capture_hudless_at_ms.store(0, std::memory_order_release);
 		g_capture_depth.Reset();
 		g_capture_output.Reset();
 		if (g_capture_matrix_buffer != nullptr)
@@ -9061,6 +9071,165 @@ static bool copy_capture_texture(ID3D12GraphicsCommandList *list, ID3D12Resource
 	return true;
 }
 
+static void capture_hud_pipeline(reshade::api::device *device, reshade::api::pipeline_layout layout,
+	uint32_t count, const reshade::api::pipeline_subobject *subobjects, reshade::api::pipeline pipeline)
+{
+	hudlook_pipeline(device, layout, count, subobjects, pipeline);
+}
+static void capture_hud_bind(reshade::api::command_list *list, reshade::api::pipeline_stage, reshade::api::pipeline pipeline)
+{
+	if (!g_capture_discovery || list == nullptr) return;
+	std::lock_guard<std::mutex> lock(g_capture_hud_lock);
+	g_capture_hud_lists[reinterpret_cast<void *>(list->get_native())].pipeline = pipeline.handle;
+}
+static void capture_hud_target(reshade::api::command_list *list, reshade::api::resource_view view)
+{
+	if (!g_capture_discovery || list == nullptr) return;
+	const uint64_t target = view.handle != 0 ? list->get_device()->get_resource_from_view(view).handle : 0;
+	std::lock_guard<std::mutex> lock(g_capture_hud_lock);
+	g_capture_hud_lists[reinterpret_cast<void *>(list->get_native())].target = target;
+}
+static void capture_hud_targets(reshade::api::command_list *list, uint32_t count,
+	const reshade::api::resource_view *targets, reshade::api::resource_view)
+{
+	capture_hud_target(list, count != 0 ? targets[0] : reshade::api::resource_view{0});
+}
+static bool capture_hud_begin_pass(reshade::api::command_list *list, uint32_t count,
+	const reshade::api::render_pass_render_target_desc *targets,
+	const reshade::api::render_pass_depth_stencil_desc *, reshade::api::render_pass_flags)
+{
+	if (list != nullptr)
+	{
+		if (count != 0) capture_hud_target(list, targets[0].view);
+		std::lock_guard<std::mutex> lock(g_capture_hud_lock);
+		g_capture_hud_lists[reinterpret_cast<void *>(list->get_native())].in_render_pass = true;
+	}
+	return false;
+}
+static bool capture_hud_end_pass(reshade::api::command_list *list)
+{
+	if (list != nullptr)
+	{
+		std::lock_guard<std::mutex> lock(g_capture_hud_lock);
+		g_capture_hud_lists[reinterpret_cast<void *>(list->get_native())].in_render_pass = false;
+	}
+	return false;
+}
+static void capture_hud_reset(reshade::api::command_list *list)
+{
+	if (list == nullptr) return;
+	std::lock_guard<std::mutex> lock(g_capture_hud_lock);
+	g_capture_hud_lists[reinterpret_cast<void *>(list->get_native())] = CaptureHudListState{};
+}
+static bool capture_hudless_colour(reshade::api::command_list *list, uint64_t target)
+{
+	if (list == nullptr || target == 0 || list->get_device()->get_api() != reshade::api::device_api::d3d12)
+		return false;
+	ID3D12Device *device = reinterpret_cast<ID3D12Device *>(list->get_device()->get_native());
+	ID3D12GraphicsCommandList *native_list = reinterpret_cast<ID3D12GraphicsCommandList *>(list->get_native());
+	if (device == nullptr || native_list == nullptr) return false;
+	if (g_capture_fence != nullptr && g_capture_fence->GetCompletedValue() < g_capture_sent) return false;
+
+	SceneTargetPairCandidate candidate = {};
+	{
+		std::lock_guard<std::mutex> lock(g_camera_matrix_lock);
+		const auto found = g_scene_target_pairs.find(CameraBufferKey{ list->get_device(), target });
+		if (found == g_scene_target_pairs.end()) return false;
+		candidate = found->second;
+	}
+	const uint64_t now = GetTickCount64();
+	if (!candidate.native_resources_valid || !candidate.colour_resource ||
+		!candidate.colour_usage_known || !candidate.depth_usage_known ||
+		now < candidate.observed_at_ms || now - candidate.observed_at_ms > 250)
+		return false;
+	D3D12_RESOURCE_STATES source_state = D3D12_RESOURCE_STATE_COMMON;
+	if (!capture_native_state(candidate.colour_access, source_state) || source_state != D3D12_RESOURCE_STATE_RENDER_TARGET)
+		return false;
+	ID3D12Resource *source = candidate.colour_resource.Get();
+	const D3D12_RESOURCE_DESC desc = source->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 ||
+		desc.DepthOrArraySize != 1 || desc.MipLevels != 1 ||
+		desc.Width != candidate.width || desc.Height != candidate.height)
+		return false;
+	{
+		std::lock_guard<std::mutex> lock(g_capture_hud_lock);
+		if (g_capture_device == nullptr) g_capture_device = device;
+		else if (g_capture_device.Get() != device) return false;
+	}
+	const DXGI_FORMAT format = readable(desc.Format);
+	const D3D12_RESOURCE_DESC old_desc = g_capture_colour != nullptr ? g_capture_colour->GetDesc() : D3D12_RESOURCE_DESC{};
+	if (g_capture_colour == nullptr || old_desc.Width != desc.Width || old_desc.Height != desc.Height || old_desc.Format != format)
+	{
+		g_capture_colour = make_capture_texture(device, format, desc.Width, desc.Height);
+		if (!g_capture_colour) return false;
+		g_capture_output.Reset();
+		g_capture_ngx_probe_done = false;
+	}
+	if (!copy_capture_texture(native_list, source, g_capture_colour.Get(), source_state)) return false;
+	g_capture_hudless_source.store(target, std::memory_order_release);
+	g_capture_hudless_at_ms.store(now, std::memory_order_release);
+	g_capture_hudless_valid.store(true, std::memory_order_release);
+	return true;
+}
+static bool capture_hud_draw(reshade::api::command_list *list)
+{
+	if (!g_capture_discovery || list == nullptr) return false;
+	void *native = reinterpret_cast<void *>(list->get_native());
+	CaptureHudListState state = {};
+	{
+		std::lock_guard<std::mutex> lock(g_capture_hud_lock);
+		auto &stored = g_capture_hud_lists[native];
+		state = stored;
+	}
+	HudPipeline pipeline = {};
+	{
+		std::lock_guard<std::mutex> lock(g_hudlook_lock);
+		const auto found = g_hud_pipelines.find(state.pipeline);
+		if (found == g_hud_pipelines.end()) return false;
+		pipeline = found->second;
+	}
+	const bool overwrite = !pipeline.blend ||
+		(pipeline.src == static_cast<uint8_t>(reshade::api::blend_factor::one) &&
+		 pipeline.dst == static_cast<uint8_t>(reshade::api::blend_factor::zero));
+	const bool alpha_blend = pipeline.blend &&
+		((pipeline.src == static_cast<uint8_t>(reshade::api::blend_factor::source_alpha) &&
+		  pipeline.dst == static_cast<uint8_t>(reshade::api::blend_factor::one_minus_source_alpha)) ||
+		 (pipeline.src == static_cast<uint8_t>(reshade::api::blend_factor::one) &&
+		  pipeline.dst == static_cast<uint8_t>(reshade::api::blend_factor::one_minus_source_alpha)));
+	hud_capture_pattern::Action action;
+	{
+		std::lock_guard<std::mutex> lock(g_capture_hud_lock);
+		auto &stored = g_capture_hud_lists[native];
+		action = hud_capture_pattern::observe(stored.pattern, overwrite, alpha_blend, state.pipeline);
+		state.in_render_pass = stored.in_render_pass;
+	}
+	if (action == hud_capture_pattern::Action::CaptureBeforeHud)
+	{
+		if (state.in_render_pass || !capture_hudless_colour(list, state.target))
+		{
+			std::lock_guard<std::mutex> lock(g_capture_hud_lock);
+			g_capture_hud_lists[native].pattern.step = 3;
+		}
+	}
+	else if (action == hud_capture_pattern::Action::InvalidateCapture &&
+		g_capture_hudless_source.load(std::memory_order_acquire) == state.target)
+		g_capture_hudless_valid.store(false, std::memory_order_release);
+	return false;
+}
+static bool capture_hud_draw(reshade::api::command_list *list, uint32_t, uint32_t, uint32_t, uint32_t)
+{
+	return capture_hud_draw(list);
+}
+static bool capture_hud_draw_indexed(reshade::api::command_list *list, uint32_t, uint32_t, uint32_t, int32_t, uint32_t)
+{
+	return capture_hud_draw(list);
+}
+static bool capture_hud_draw_indirect(reshade::api::command_list *list, reshade::api::indirect_command,
+	reshade::api::resource, uint64_t, uint32_t, uint32_t)
+{
+	return capture_hud_draw(list);
+}
+
 // Capture the selected pair on the game's own direct queue. Copies stay on
 // the GPU, source states are restored, and a fence prevents allocator or
 // destination reuse while the previous capture is still running.
@@ -9072,11 +9241,9 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 	ID3D12Resource *colour, ID3D12Resource *depth, uint32_t width, uint32_t height,
 	const CameraTargetMatrixPair &camera)
 {
-	if (g_capture_ngx_probe_done || device == nullptr || list == nullptr || colour == nullptr || depth == nullptr ||
+	if (device == nullptr || list == nullptr || colour == nullptr || depth == nullptr ||
 		!camera.has_view || !camera.has_projection)
 		return;
-	g_capture_ngx_probe_done = true;
-
 	const D3D12_RESOURCE_DESC colour_desc = colour->GetDesc();
 	const D3D12_RESOURCE_DESC depth_desc = depth->GetDesc();
 	if (colour_desc.Width > UINT32_MAX || colour_desc.Height > UINT32_MAX ||
@@ -9093,8 +9260,10 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 		return;
 	}
 
-	g_capture_output = make_capture_texture(device, colour_desc.Format, colour_desc.Width,
-		static_cast<uint32_t>(colour_desc.Height), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	const D3D12_RESOURCE_DESC old_output_desc = g_capture_output != nullptr ? g_capture_output->GetDesc() : D3D12_RESOURCE_DESC{};
+	if (g_capture_output == nullptr || old_output_desc.Width != colour_desc.Width || old_output_desc.Height != colour_desc.Height || old_output_desc.Format != colour_desc.Format)
+		g_capture_output = make_capture_texture(device, colour_desc.Format, colour_desc.Width,
+			static_cast<uint32_t>(colour_desc.Height), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 	if (!g_capture_output)
 	{
 		logf("Frame Warp: NGX capture probe skipped; could not create its off-screen output texture");
@@ -9168,8 +9337,11 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 		D3D12_RESOURCE_BARRIER from_output = transition(g_capture_output.Get(),
 			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
 		list->ResourceBarrier(1, &from_output);
-		if (evaluated)
-			logf("Frame Warp: NGX accepted captured colour/depth and target-matched camera matrices in an off-screen probe; output was not presented");
+		if (evaluated && !g_capture_ngx_probe_done)
+		{
+			g_capture_ngx_probe_done = true;
+			logf("Frame Warp: NGX accepted a pre-HUD colour capture, matched depth and camera matrices in an off-screen evaluation; output was not presented");
+		}
 		else
 			logf("Frame Warp: NGX capture probe failed (%s)", g_warp.status().c_str());
 	}
@@ -9205,6 +9377,10 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 			camera = found->second;
 	}
 	if (!pair.native_resources_valid || !pair.colour_resource || !pair.depth_resource ||
+		!g_capture_hudless_valid.load(std::memory_order_acquire) ||
+		g_capture_hudless_source.load(std::memory_order_acquire) != pair.colour_handle ||
+		now < g_capture_hudless_at_ms.load(std::memory_order_acquire) ||
+		now - g_capture_hudless_at_ms.load(std::memory_order_acquire) > 250 ||
 		!camera.has_view || !camera.has_projection || !camera.view_input_snapshot_stable ||
 		camera.view_buffer != pair.view_buffer || camera.projection_buffer != pair.projection_buffer ||
 		now < camera.view_updated_at_ms || now - camera.view_updated_at_ms > 250 ||
@@ -9294,29 +9470,26 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	default: return; // Unknown depth encodings are not guessed.
 	}
 
-	const bool resize = g_capture_colour == nullptr || g_capture_depth == nullptr ||
+	const bool colour_mismatch = g_capture_colour == nullptr ||
 		g_capture_colour->GetDesc().Width != colour_desc.Width ||
 		g_capture_colour->GetDesc().Height != colour_desc.Height ||
-		g_capture_colour->GetDesc().Format != colour_format ||
+		g_capture_colour->GetDesc().Format != colour_format;
+	if (colour_mismatch) { g_capture_hudless_valid.store(false, std::memory_order_release); return; }
+	const bool depth_resize = g_capture_depth == nullptr ||
+		g_capture_depth->GetDesc().Width != depth_desc.Width ||
+		g_capture_depth->GetDesc().Height != depth_desc.Height ||
 		g_capture_depth->GetDesc().Format != depth_format;
-	if (resize)
+	if (depth_resize)
 	{
-		g_capture_colour = make_capture_texture(native_device, colour_format, colour_desc.Width, colour_desc.Height);
 		g_capture_depth = make_capture_texture(native_device, depth_format, depth_desc.Width, depth_desc.Height);
 		g_capture_output.Reset();
 		g_capture_ngx_probe_done = false;
-		if (!g_capture_colour || !g_capture_depth)
-		{
-			g_capture_colour.Reset();
-			g_capture_depth.Reset();
-			return;
-		}
+		if (!g_capture_depth) return;
 	}
 
 	if (FAILED(g_capture_allocator->Reset()) || FAILED(g_capture_list->Reset(g_capture_allocator.Get(), nullptr)))
 		return;
-	if (!copy_capture_texture(g_capture_list.Get(), colour_source, g_capture_colour.Get(), colour_state) ||
-		!copy_capture_texture(g_capture_list.Get(), depth_source, g_capture_depth.Get(), depth_state))
+	if (!copy_capture_texture(g_capture_list.Get(), depth_source, g_capture_depth.Get(), depth_state))
 	{
 		g_capture_failed = true;
 		return;
@@ -9337,6 +9510,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		return;
 	}
 	g_capture_sent = signal;
+	g_capture_hudless_valid.store(false, std::memory_order_release);
 
 	uint64_t signature = pair.colour_handle ^ (pair.depth_handle + 0x9e3779b97f4a7c15ull);
 	signature ^= signature >> 30; signature *= 0xbf58476d1ce4e5b9ull;
@@ -10086,6 +10260,16 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	g_capture_discovery = GetFileAttributesW(beside(L"framewarp-capture-discovery.on").c_str()) != INVALID_FILE_ATTRIBUTES;
 	if (g_capture_discovery)
 	{
+		// Detect and copy a matched scene target immediately before its first HUD blend.
+		reshade::register_event<reshade::addon_event::init_pipeline>(capture_hud_pipeline);
+		reshade::register_event<reshade::addon_event::bind_pipeline>(capture_hud_bind);
+		reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(capture_hud_targets);
+		reshade::register_event<reshade::addon_event::begin_render_pass>(capture_hud_begin_pass);
+		reshade::register_event<reshade::addon_event::end_render_pass>(capture_hud_end_pass);
+		reshade::register_event<reshade::addon_event::draw>(capture_hud_draw);
+		reshade::register_event<reshade::addon_event::draw_indexed>(capture_hud_draw_indexed);
+		reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(capture_hud_draw_indirect);
+		reshade::register_event<reshade::addon_event::reset_command_list>(capture_hud_reset);
 		// D3D12/Vulkan barrier events reveal when a scene-sized target becomes
 		// shader-readable after rendering. D3D11 does not expose this signal.
 		reshade::register_event<reshade::addon_event::barrier>(ngx_capture::OnBarrier);
