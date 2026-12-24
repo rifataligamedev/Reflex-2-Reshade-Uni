@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <limits>
 
 void logf(const char *, ...)
 {
@@ -112,6 +113,25 @@ static void test_camera_prediction_rotation()
 
 	const double excessive[3] = { 0.6, 0.0, 0.0 };
 	assert(!apply_camera_rotation_delta(view, excessive, predicted));
+	const double mixed_rotation[3] = { 0.08, -0.11, 0.05 };
+	assert(apply_camera_rotation_delta(view, mixed_rotation, predicted));
+	// The rotation basis must remain orthonormal for a combined 3-axis update.
+	for (int row = 0; row < 3; ++row)
+		for (int other = 0; other < 3; ++other)
+		{
+			double dot = 0.0;
+			for (int col = 0; col < 3; ++col)
+				dot += static_cast<double>(predicted[row * 4 + col]) * predicted[other * 4 + col];
+			assert(std::fabs(dot - (row == other ? 1.0 : 0.0)) < 1.0e-5);
+		}
+	// A zero prediction must leave every matrix element unchanged.
+	const double no_rotation[3] = {};
+	float unchanged[16] = {};
+	assert(apply_camera_rotation_delta(view, no_rotation, unchanged));
+	for (int i = 0; i < 16; ++i)
+		assert(unchanged[i] == view[i]);
+	const double invalid_rotation[3] = { std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0 };
+	assert(!apply_camera_rotation_delta(view, invalid_rotation, predicted));
 }
 
 static void test_hud_capture_pattern()
