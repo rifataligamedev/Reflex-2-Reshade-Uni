@@ -83,6 +83,21 @@ namespace ngx_capture
 				[&](const CommandConstantBufferBinding &binding) { return binding.resource_handle == resource.handle; }),
 				command.second.end());
 		}
+		for (auto &command : command_shader_resources_)
+		{
+			const auto owner = command_owners_.find(command.first);
+			if (owner == command_owners_.end() || owner->second != device)
+				continue;
+			command.second.erase(std::remove_if(command.second.begin(), command.second.end(),
+				[&](const CommandShaderResourceBinding &binding) { return binding.resource_handle == resource.handle; }),
+				command.second.end());
+		}
+		for (auto &command : command_rendered_targets_)
+		{
+			const auto owner = command_owners_.find(command.first);
+			if (owner != command_owners_.end() && owner->second == device)
+				command.second.erase(resource.handle);
+		}
 		for (auto &table : descriptor_table_constant_buffers_)
 		{
 			if (table.first.device != device)
@@ -134,7 +149,18 @@ namespace ngx_capture
 		const auto found = views_.find(key);
 		if (found == views_.end())
 			return;
+		const uint64_t resource_handle = found->second.resource_handle;
 		views_.erase(found);
+		for (auto &command : command_shader_resources_)
+		{
+			const auto owner = command_owners_.find(command.first);
+			if (owner != command_owners_.end() && owner->second == device)
+				command.second.erase(std::remove_if(command.second.begin(), command.second.end(),
+					[&](const CommandShaderResourceBinding &binding)
+					{
+						return binding.view_handle == view.handle || binding.resource_handle == resource_handle;
+					}), command.second.end());
+		}
 		for (auto &entry : command_targets_)
 		{
 			const auto owner = command_owners_.find(entry.first);
@@ -307,6 +333,71 @@ namespace ngx_capture
 	}
 
 
+
+	void ResourceTracker::BindShaderResources(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
+	                                          reshade::api::pipeline_layout layout, uint32_t layout_param,
+	                                          const reshade::api::descriptor_table_update &update)
+	{
+		if (cmd == nullptr || update.descriptors == nullptr || update.count == 0)
+			return;
+		if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::shader_stage::all_graphics)) == 0)
+			return;
+		const bool is_view_array = update.type == reshade::api::descriptor_type::shader_resource_view;
+		const bool is_sampler_view_array = update.type == reshade::api::descriptor_type::sampler_with_resource_view;
+		if (!is_view_array && !is_sampler_view_array)
+			return;
+
+		reshade::api::device *device = cmd->get_device();
+		if (device == nullptr)
+			return;
+		const auto *views = is_view_array
+			? static_cast<const reshade::api::resource_view *>(update.descriptors) : nullptr;
+		const auto *sampler_views = is_sampler_view_array
+			? static_cast<const reshade::api::sampler_with_resource_view *>(update.descriptors) : nullptr;
+		const uint32_t count = update.count > 256 ? 256 : update.count;
+		const uint64_t command_key = reinterpret_cast<uint64_t>(cmd);
+
+		std::lock_guard<std::mutex> lock(mutex_);
+		command_owners_[command_key] = device;
+		auto &bindings = command_shader_resources_[command_key];
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			const reshade::api::resource_view view = is_view_array ? views[i] : sampler_views[i].view;
+			const uint32_t array_index = update.array_offset + i;
+			auto existing = std::find_if(bindings.begin(), bindings.end(),
+				[&](const CommandShaderResourceBinding &binding)
+				{
+					return binding.stages == static_cast<uint32_t>(stages) &&
+						binding.layout == layout.handle &&
+						binding.layout_param == layout_param &&
+						binding.binding == update.binding &&
+						binding.array_offset == array_index;
+				});
+
+			uint64_t resource_handle = 0;
+			if (view.handle != 0)
+			{
+				const auto tracked = views_.find(ResourceKey{ device, view.handle });
+				resource_handle = tracked != views_.end()
+					? tracked->second.resource_handle : device->get_resource_from_view(view).handle;
+			}
+
+			CommandShaderResourceBinding binding = {};
+			binding.stages = static_cast<uint32_t>(stages);
+			binding.layout = layout.handle;
+			binding.layout_param = layout_param;
+			binding.binding = update.binding;
+			binding.array_offset = array_index;
+			binding.resource_handle = resource_handle;
+			binding.view_handle = view.handle;
+
+			if (existing != bindings.end())
+				*existing = binding;
+			else if (bindings.size() < 2048)
+				bindings.push_back(binding);
+		}
+	}
+
 	void ResourceTracker::UpdateConstantBufferDescriptors(reshade::api::device *device, uint32_t count,
 	                                                      const reshade::api::descriptor_table_update *updates)
 	{
@@ -443,6 +534,24 @@ namespace ngx_capture
 			return;
 		const auto states = command_resource_states_.find(command_key);
 		const auto bound_constant_buffers = command_constant_buffers_.find(command_key);
+		const auto bound_shader_resources = command_shader_resources_.find(command_key);
+		auto &rendered_targets = command_rendered_targets_[command_key];
+
+		// A render target sampled by a later draw is evidence of a scene input.
+		// This works for D3D11 too, where explicit resource barriers are unavailable.
+		if (bound_shader_resources != command_shader_resources_.end())
+		{
+			for (const CommandShaderResourceBinding &binding : bound_shader_resources->second)
+			{
+				const uint64_t handle = binding.resource_handle;
+				if (handle == 0 || rendered_targets.find(handle) == rendered_targets.end())
+					continue;
+				const auto sampled = resources_.find(ResourceKey{ device, handle });
+				if (sampled != resources_.end() && sampled->second.is_texture &&
+					(sampled->second.seen_as_render_target || sampled->second.seen_as_depth_stencil))
+					pending_frame_shader_reads_[device].insert(handle);
+			}
+		}
 
 		auto record = [&](uint64_t handle, bool depth_stencil)
 		{
@@ -477,6 +586,28 @@ namespace ngx_capture
 				static_cast<unsigned long long>(info.handle), info.width, info.height, info.format,
 				info.is_depth_stencil ? info.depth_stencil_view_format : info.render_target_view_format, info.samples);
 			reshade::log::message(reshade::log::level::info, message);
+		};
+
+		auto mark_rendered_target = [&](uint64_t handle, bool depth_stencil)
+		{
+			if (handle == 0)
+				return;
+			if (states != command_resource_states_.end())
+			{
+				const auto state = states->second.find(handle);
+				if (state != states->second.end())
+				{
+					const auto usage = static_cast<reshade::api::resource_usage>(state->second);
+					const bool valid_target_state = depth_stencil
+						? HasUsage(usage, reshade::api::resource_usage::depth_stencil)
+						: HasUsage(usage, reshade::api::resource_usage::render_target);
+					if (!valid_target_state)
+						return;
+				}
+			}
+			const auto resource = resources_.find(ResourceKey{ device, handle });
+			if (resource != resources_.end() && resource->second.is_texture)
+				rendered_targets.insert(handle);
 		};
 
 		auto associate_constant_buffers = [&](uint64_t target_handle)
@@ -514,10 +645,12 @@ namespace ngx_capture
 			if (!duplicate)
 			{
 				record(handle, false);
+				mark_rendered_target(handle, false);
 				associate_constant_buffers(handle);
 			}
 		}
 		record(targets->second.depth_stencil, true);
+		mark_rendered_target(targets->second.depth_stencil, true);
 		associate_constant_buffers(targets->second.depth_stencil);
 	}
 
@@ -595,6 +728,9 @@ namespace ngx_capture
 			const auto pending_links = pending_frame_target_constant_buffers_.find(device);
 			if (pending_links != pending_frame_target_constant_buffers_.end())
 				frame_target_constant_buffers.swap(pending_links->second);
+			for (const auto &owner : command_owners_)
+				if (owner.second == device)
+					command_rendered_targets_[owner.first].clear();
 		}
 		if (frame_draws.empty())
 			return;
@@ -733,6 +869,8 @@ namespace ngx_capture
 		command_targets_.erase(command_key);
 		command_resource_states_.erase(command_key);
 		command_constant_buffers_.erase(command_key);
+		command_shader_resources_.erase(command_key);
+		command_rendered_targets_.erase(command_key);
 		command_owners_.erase(command_key);
 	}
 
@@ -761,6 +899,8 @@ namespace ngx_capture
 				command_targets_.erase(it->first);
 				command_resource_states_.erase(it->first);
 				command_constant_buffers_.erase(it->first);
+				command_shader_resources_.erase(it->first);
+				command_rendered_targets_.erase(it->first);
 				it = command_owners_.erase(it);
 			}
 			else
@@ -822,6 +962,7 @@ namespace ngx_capture
 	                      const reshade::api::descriptor_table_update &update)
 	{
 		GetResourceTracker().BindConstantBuffers(cmd, stages, layout, layout_param, update);
+		GetResourceTracker().BindShaderResources(cmd, stages, layout, layout_param, update);
 	}
 
 	bool OnUpdateDescriptorTables(reshade::api::device *device, uint32_t count,
