@@ -275,6 +275,29 @@ namespace ngx_capture
 		targets.depth_stencil_view = dsv.handle;
 		targets.depth_stencil = ResolveView(device, dsv, true);
 		const uint64_t command_key = reinterpret_cast<uint64_t>(cmd);
+
+		// D3D11 automatically unbinds an SRV when the same resource becomes an
+		// output. Mirror that here so stale bindings cannot look like later reads.
+		auto bound_shader_resources = command_shader_resources_.find(command_key);
+		if (bound_shader_resources != command_shader_resources_.end())
+		{
+			auto is_new_output = [&](uint64_t resource_handle)
+			{
+				if (resource_handle == 0)
+					return false;
+				if (targets.depth_stencil == resource_handle)
+					return true;
+				return std::find(targets.render_targets.begin(), targets.render_targets.end(),
+				                 resource_handle) != targets.render_targets.end();
+			};
+			bound_shader_resources->second.erase(std::remove_if(
+				bound_shader_resources->second.begin(), bound_shader_resources->second.end(),
+				[&](const CommandShaderResourceBinding &binding)
+				{
+					return is_new_output(binding.resource_handle);
+				}), bound_shader_resources->second.end());
+		}
+
 		command_targets_[command_key] = std::move(targets);
 		command_owners_[command_key] = device;
 	}
@@ -755,8 +778,8 @@ namespace ngx_capture
 			ResourceInfo &info = resource->second;
 			info.last_frame_draw_calls = entry.second;
 
-			// A D3D12 resource transition from render/depth output to shader read
-			// confirms that a later rendering pass consumes this target.
+			// Either an explicit API barrier or a later graphics draw sampled this
+			// previously rendered target. This also covers D3D11, which has no barriers.
 			if (frame_shader_reads.find(entry.first) == frame_shader_reads.end())
 			{
 				info.consecutive_present_count = 0;
