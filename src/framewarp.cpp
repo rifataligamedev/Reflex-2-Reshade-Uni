@@ -6660,25 +6660,6 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	if (back == nullptr || native_queue == nullptr)
 		return;
 
-	// Generic D3D12 games may never evaluate Streamline/DLSS, so obtain the
-	// game's native device from its present queue before creating our own GPU
-	// resources and command list. Keep the Streamline-provided device if one
-	// has already been recorded.
-	bool need_game_device = false;
-	EnterCriticalSection(&g_lock);
-	need_game_device = g_game_device == nullptr;
-	LeaveCriticalSection(&g_lock);
-	if (need_game_device)
-	{
-		ComPtr<ID3D12Device> queue_device;
-		if (SUCCEEDED(native_queue->GetDevice(IID_PPV_ARGS(&queue_device))))
-		{
-			EnterCriticalSection(&g_lock);
-			if (g_game_device == nullptr)
-				g_game_device = queue_device;
-			LeaveCriticalSection(&g_lock);
-		}
-	}
 	if (!own_objects())
 		return;
 	if (!g_warp.tried())
@@ -8646,6 +8627,32 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 	// (Not the add-on's own layer.)
 	if (g_over_window.load() != nullptr && static_cast<HWND>(swapchain->get_hwnd()) == g_over_window.load())
 		return;
+
+	// Acquire the game's native D3D12 device from its present queue even when
+	// the game never evaluates DLSS or Streamline. This must happen before the
+	// legacy warp path's camera/depth checks, which generic games cannot pass.
+	if (queue != nullptr && swapchain->get_device()->get_api() == reshade::api::device_api::d3d12)
+	{
+		ID3D12CommandQueue *native_queue = reinterpret_cast<ID3D12CommandQueue *>(queue->get_native());
+		if (native_queue != nullptr)
+		{
+			bool need_game_device = false;
+			EnterCriticalSection(&g_lock);
+			need_game_device = g_game_device == nullptr;
+			LeaveCriticalSection(&g_lock);
+			if (need_game_device)
+			{
+				ComPtr<ID3D12Device> queue_device;
+				if (SUCCEEDED(native_queue->GetDevice(IID_PPV_ARGS(&queue_device))))
+				{
+					EnterCriticalSection(&g_lock);
+					if (g_game_device == nullptr)
+						g_game_device = queue_device;
+					LeaveCriticalSection(&g_lock);
+				}
+			}
+		}
+	}
 	rec_flush();
 	// When the game began to simulate the frame being presented (once a frame).
 	static uint32_t last = 0xFFFFFFFFu;
