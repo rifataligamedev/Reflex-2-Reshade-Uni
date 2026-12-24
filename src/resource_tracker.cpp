@@ -105,6 +105,13 @@ namespace ngx_capture
 			for (auto it = table.second.begin(); it != table.second.end();)
 				if (it->second == resource.handle) it = table.second.erase(it); else ++it;
 		}
+		for (auto &table : descriptor_table_shader_resources_)
+		{
+			if (table.first.device != device)
+				continue;
+			for (auto it = table.second.begin(); it != table.second.end();)
+				if (it->second.resource_handle == resource.handle) it = table.second.erase(it); else ++it;
+		}
 		for (auto it = views_.begin(); it != views_.end();)
 			if (it->first.device == device && it->second.resource_handle == resource.handle)
 				it = views_.erase(it);
@@ -159,6 +166,13 @@ namespace ngx_capture
 					{
 						return binding.view_handle == view.handle;
 					}), command.second.end());
+		}
+		for (auto &table : descriptor_table_shader_resources_)
+		{
+			if (table.first.device != device)
+				continue;
+			for (auto it = table.second.begin(); it != table.second.end();)
+				if (it->second.view_handle == view.handle) it = table.second.erase(it); else ++it;
 		}
 		for (auto &entry : command_targets_)
 		{
@@ -494,6 +508,102 @@ namespace ngx_capture
 		}
 	}
 
+
+	void ResourceTracker::UpdateShaderResourceDescriptors(reshade::api::device *device, uint32_t count,
+	                                                      const reshade::api::descriptor_table_update *updates)
+	{
+		if (device == nullptr || count == 0 || updates == nullptr)
+			return;
+		std::lock_guard<std::mutex> lock(mutex_);
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			const reshade::api::descriptor_table_update &update = updates[i];
+			if (update.table.handle == 0 || update.count == 0)
+				continue;
+
+			const bool is_view_array =
+				update.type == reshade::api::descriptor_type::shader_resource_view ||
+				update.type == reshade::api::descriptor_type::buffer_shader_resource_view;
+			const bool is_sampler_view_array =
+				update.type == reshade::api::descriptor_type::sampler_with_resource_view;
+			const auto *views = is_view_array
+				? static_cast<const reshade::api::resource_view *>(update.descriptors) : nullptr;
+			const auto *sampler_views = is_sampler_view_array
+				? static_cast<const reshade::api::sampler_with_resource_view *>(update.descriptors) : nullptr;
+			auto &slots = descriptor_table_shader_resources_[ResourceKey{ device, update.table.handle }];
+			const uint32_t descriptor_count = update.count > 256 ? 256 : update.count;
+			for (uint32_t n = 0; n < descriptor_count; ++n)
+			{
+				const uint64_t slot = (static_cast<uint64_t>(update.binding) << 32) |
+					static_cast<uint64_t>(update.array_offset + n);
+				if (views == nullptr && sampler_views == nullptr)
+				{
+					slots.erase(slot);
+					continue;
+				}
+				const reshade::api::resource_view view = views != nullptr ? views[n] : sampler_views[n].view;
+				if (view.handle == 0)
+				{
+					slots.erase(slot);
+					continue;
+				}
+				const auto tracked = views_.find(ResourceKey{ device, view.handle });
+				const uint64_t resource_handle = tracked != views_.end()
+					? tracked->second.resource_handle : device->get_resource_from_view(view).handle;
+				if (resource_handle == 0)
+				{
+					slots.erase(slot);
+					continue;
+				}
+				slots[slot] = TableShaderResourceEntry{ resource_handle, view.handle };
+			}
+			if (slots.empty())
+				descriptor_table_shader_resources_.erase(ResourceKey{ device, update.table.handle });
+		}
+	}
+
+	void ResourceTracker::CopyShaderResourceDescriptors(reshade::api::device *device, uint32_t count,
+	                                                    const reshade::api::descriptor_table_copy *copies)
+	{
+		if (device == nullptr || count == 0 || copies == nullptr)
+			return;
+		std::lock_guard<std::mutex> lock(mutex_);
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			const reshade::api::descriptor_table_copy &copy = copies[i];
+			if (copy.dest_table.handle == 0 || copy.count == 0)
+				continue;
+
+			const uint32_t descriptor_count = copy.count > 256 ? 256 : copy.count;
+			std::vector<TableShaderResourceEntry> source_values(descriptor_count);
+			const auto source = descriptor_table_shader_resources_.find(ResourceKey{ device, copy.source_table.handle });
+			for (uint32_t n = 0; n < descriptor_count; ++n)
+			{
+				const uint64_t source_slot = (static_cast<uint64_t>(copy.source_binding) << 32) |
+					static_cast<uint64_t>(copy.source_array_offset + n);
+				if (source != descriptor_table_shader_resources_.end())
+				{
+					const auto value = source->second.find(source_slot);
+					if (value != source->second.end())
+						source_values[n] = value->second;
+				}
+			}
+
+			auto &destination = descriptor_table_shader_resources_[ResourceKey{ device, copy.dest_table.handle }];
+			for (uint32_t n = 0; n < descriptor_count; ++n)
+			{
+				const uint64_t destination_slot = (static_cast<uint64_t>(copy.dest_binding) << 32) |
+					static_cast<uint64_t>(copy.dest_array_offset + n);
+				if (source_values[n].resource_handle != 0)
+					destination[destination_slot] = source_values[n];
+				else
+					destination.erase(destination_slot);
+			}
+			if (destination.empty())
+				descriptor_table_shader_resources_.erase(ResourceKey{ device, copy.dest_table.handle });
+		}
+	}
+
 	void ResourceTracker::BindDescriptorTables(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
 	                                           reshade::api::pipeline_layout layout, uint32_t first, uint32_t count,
 	                                           const reshade::api::descriptor_table *tables,
@@ -509,6 +619,7 @@ namespace ngx_capture
 		std::lock_guard<std::mutex> lock(mutex_);
 		command_owners_[command_key] = device;
 		auto &bindings = command_constant_buffers_[command_key];
+		auto &shader_resources = command_shader_resources_[command_key];
 		const uint32_t table_count = count > 64 ? 64 : count;
 		for (uint32_t i = 0; i < table_count; ++i)
 		{
@@ -519,24 +630,51 @@ namespace ngx_capture
 					return binding.stages == static_cast<uint32_t>(stages) &&
 						binding.layout == layout.handle && binding.layout_param == layout_param;
 				}), bindings.end());
+			shader_resources.erase(std::remove_if(shader_resources.begin(), shader_resources.end(),
+				[&](const CommandShaderResourceBinding &binding)
+				{
+					return binding.stages == static_cast<uint32_t>(stages) &&
+						binding.layout == layout.handle && binding.layout_param == layout_param;
+				}), shader_resources.end());
 
 			if (tables[i].handle == 0)
 				continue;
-			const auto table = descriptor_table_constant_buffers_.find(ResourceKey{ device, tables[i].handle });
-			if (table == descriptor_table_constant_buffers_.end())
-				continue;
-			for (const auto &slot : table->second)
+			const ResourceKey table_key{ device, tables[i].handle };
+			const auto cb_table = descriptor_table_constant_buffers_.find(table_key);
+			if (cb_table != descriptor_table_constant_buffers_.end())
 			{
-				if (bindings.size() >= 1024)
-					break;
-				CommandConstantBufferBinding binding = {};
-				binding.stages = static_cast<uint32_t>(stages);
-				binding.layout = layout.handle;
-				binding.layout_param = layout_param;
-				binding.binding = static_cast<uint32_t>(slot.first >> 32);
-				binding.array_offset = static_cast<uint32_t>(slot.first);
-				binding.resource_handle = slot.second;
-				bindings.push_back(binding);
+				for (const auto &slot : cb_table->second)
+				{
+					if (bindings.size() >= 1024)
+						break;
+					CommandConstantBufferBinding binding = {};
+					binding.stages = static_cast<uint32_t>(stages);
+					binding.layout = layout.handle;
+					binding.layout_param = layout_param;
+					binding.binding = static_cast<uint32_t>(slot.first >> 32);
+					binding.array_offset = static_cast<uint32_t>(slot.first);
+					binding.resource_handle = slot.second;
+					bindings.push_back(binding);
+				}
+			}
+
+			const auto srv_table = descriptor_table_shader_resources_.find(table_key);
+			if (srv_table != descriptor_table_shader_resources_.end())
+			{
+				for (const auto &slot : srv_table->second)
+				{
+					if (shader_resources.size() >= 2048)
+						break;
+					CommandShaderResourceBinding binding = {};
+					binding.stages = static_cast<uint32_t>(stages);
+					binding.layout = layout.handle;
+					binding.layout_param = layout_param;
+					binding.binding = static_cast<uint32_t>(slot.first >> 32);
+					binding.array_offset = static_cast<uint32_t>(slot.first);
+					binding.resource_handle = slot.second.resource_handle;
+					binding.view_handle = slot.second.view_handle;
+					shader_resources.push_back(binding);
+				}
 			}
 		}
 	}
@@ -931,6 +1069,8 @@ namespace ngx_capture
 			if (it->first.device == device) it = views_.erase(it); else ++it;
 		for (auto it = descriptor_table_constant_buffers_.begin(); it != descriptor_table_constant_buffers_.end();)
 			if (it->first.device == device) it = descriptor_table_constant_buffers_.erase(it); else ++it;
+		for (auto it = descriptor_table_shader_resources_.begin(); it != descriptor_table_shader_resources_.end();)
+			if (it->first.device == device) it = descriptor_table_shader_resources_.erase(it); else ++it;
 		pending_frame_draws_.erase(device);
 		pending_frame_target_constant_buffers_.erase(device);
 		frame_counters_.erase(device);
@@ -1012,6 +1152,7 @@ namespace ngx_capture
 	                              const reshade::api::descriptor_table_update *updates)
 	{
 		GetResourceTracker().UpdateConstantBufferDescriptors(device, count, updates);
+		GetResourceTracker().UpdateShaderResourceDescriptors(device, count, updates);
 		return false;
 	}
 
@@ -1019,6 +1160,7 @@ namespace ngx_capture
 	                            const reshade::api::descriptor_table_copy *copies)
 	{
 		GetResourceTracker().CopyConstantBufferDescriptors(device, count, copies);
+		GetResourceTracker().CopyShaderResourceDescriptors(device, count, copies);
 		return false;
 	}
 
