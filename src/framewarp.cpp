@@ -8109,7 +8109,14 @@ static bool camera_rotation_delta(const float *previous, const float *current, d
 		return false;
 	const double sine = std::sin(angle);
 	if (std::fabs(sine) < 1.0e-8)
+	{
+		if (angle < 1.0e-7)
+		{
+			rotation[0] = rotation[1] = rotation[2] = 0.0;
+			return true;
+		}
 		return false;
+	}
 	const double scale = angle / (2.0 * sine);
 	rotation[0] = (relative[2][1] - relative[1][2]) * scale;
 	rotation[1] = (relative[0][2] - relative[2][0]) * scale;
