@@ -9215,10 +9215,11 @@ static bool capture_hudless_colour(reshade::api::command_list *list, uint64_t ta
 	if (!capture_lock.owns_lock()) return false; // Never stall a game draw callback behind present-time NGX work.
 	const bool dump_requested = GetFileAttributesW(beside(L"framewarp-capture-dump.on").c_str()) != INVALID_FILE_ATTRIBUTES;
 	const uint64_t capture_now = GetTickCount64();
-	if (!dump_requested && (g_capture_ngx_probe_done ||
-		(g_capture_ngx_probe_last_attempt_ms != 0 && capture_now >= g_capture_ngx_probe_last_attempt_ms &&
-		 capture_now - g_capture_ngx_probe_last_attempt_ms < 1000)))
-		return false; // No repeated per-frame copy after probe success or during retry backoff.
+	if ((g_capture_ngx_probe_done && (!dump_requested || g_capture_dump_done)) ||
+		((!dump_requested || g_capture_dump_done) && g_capture_ngx_probe_last_attempt_ms != 0 &&
+		 capture_now >= g_capture_ngx_probe_last_attempt_ms &&
+		 capture_now - g_capture_ngx_probe_last_attempt_ms < 1000))
+		return false; // No repeated copy after success or during retry backoff.
 	ID3D12Device *device = reinterpret_cast<ID3D12Device *>(list->get_device()->get_native());
 	ID3D12GraphicsCommandList *native_list = reinterpret_cast<ID3D12GraphicsCommandList *>(list->get_native());
 	if (device == nullptr || native_list == nullptr || native_list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
@@ -9683,10 +9684,11 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		g_capture_fence->GetCompletedValue() >= g_capture_sent)
 		flush_capture_dump();
 	const uint64_t capture_now = GetTickCount64();
-	if (!dump_marker && (g_capture_ngx_probe_done ||
-		(g_capture_ngx_probe_last_attempt_ms != 0 && capture_now >= g_capture_ngx_probe_last_attempt_ms &&
-		 capture_now - g_capture_ngx_probe_last_attempt_ms < 1000)))
-		return; // Keep the successful probe and failed-probe retry path off the per-frame hot path.
+	if ((g_capture_ngx_probe_done && (!dump_marker || g_capture_dump_done)) ||
+		((!dump_marker || g_capture_dump_done) && g_capture_ngx_probe_last_attempt_ms != 0 &&
+		 capture_now >= g_capture_ngx_probe_last_attempt_ms &&
+		 capture_now - g_capture_ngx_probe_last_attempt_ms < 1000))
+		return; // Keep successful probes and failed-probe retries off the per-frame hot path.
 
 	SceneTargetPairCandidate pair = {};
 	CameraTargetMatrixPair camera = {};
