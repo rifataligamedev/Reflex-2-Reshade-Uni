@@ -13,6 +13,9 @@ namespace ngx_capture
 	namespace
 	{
 		ResourceTracker g_tracker;
+		// A draw invalidates the last known post-barrier state until a later
+		// explicit legacy barrier establishes the resource's new state.
+		constexpr uint32_t kUnknownResourceUsage = 0xFFFFFFFFu;
 
 		bool HasUsage(reshade::api::resource_usage value, reshade::api::resource_usage flag)
 		{
@@ -821,6 +824,15 @@ namespace ngx_capture
 		record(targets->second.depth_stencil, true);
 		mark_rendered_target(targets->second.depth_stencil, true);
 		associate_constant_buffers(targets->second.depth_stencil);
+
+		// Do not carry a stale pre-draw state into Present. A later legacy
+		// barrier in this command list will replace the sentinel with a known
+		// state; an unobserved enhanced barrier therefore remains safely unknown.
+		auto &final_states = command_resource_states_[command_key];
+		for (uint64_t handle : targets->second.render_targets)
+			if (handle != 0) final_states[handle] = kUnknownResourceUsage;
+		if (targets->second.depth_stencil != 0)
+			final_states[targets->second.depth_stencil] = kUnknownResourceUsage;
 	}
 
 
