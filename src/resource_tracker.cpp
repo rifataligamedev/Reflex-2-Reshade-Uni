@@ -82,6 +82,12 @@ namespace ngx_capture
 				if (target == resource.handle) target = 0;
 			if (targets.depth_stencil == resource.handle) targets.depth_stencil = 0;
 		}
+		for (auto &entry : command_resource_states_)
+		{
+			const auto owner = command_owners_.find(entry.first);
+			if (owner != command_owners_.end() && owner->second == device)
+				entry.second.erase(resource.handle);
+		}
 	}
 
 	void ResourceTracker::RegisterView(reshade::api::device *device, reshade::api::resource resource,
@@ -234,14 +240,29 @@ namespace ngx_capture
 			return;
 
 		std::lock_guard<std::mutex> lock(mutex_);
-		const auto targets = command_targets_.find(reinterpret_cast<uint64_t>(cmd));
+		const uint64_t command_key = reinterpret_cast<uint64_t>(cmd);
+		const auto targets = command_targets_.find(command_key);
 		if (targets == command_targets_.end())
 			return;
+		const auto states = command_resource_states_.find(command_key);
 
-		auto record = [&](uint64_t handle)
+		auto record = [&](uint64_t handle, bool depth_stencil)
 		{
 			if (handle == 0)
 				return;
+			if (states != command_resource_states_.end())
+			{
+				const auto state = states->second.find(handle);
+				if (state != states->second.end())
+				{
+					const auto usage = static_cast<reshade::api::resource_usage>(state->second);
+					const bool valid_target_state = depth_stencil
+						? HasUsage(usage, reshade::api::resource_usage::depth_stencil)
+						: HasUsage(usage, reshade::api::resource_usage::render_target);
+					if (!valid_target_state)
+						return;
+				}
+			}
 			auto resource = resources_.find(ResourceKey{ device, handle });
 			if (resource == resources_.end())
 				return;
@@ -267,9 +288,9 @@ namespace ngx_capture
 			for (size_t j = 0; j < i; ++j)
 				if (targets->second.render_targets[j] == handle) { duplicate = true; break; }
 			if (!duplicate)
-				record(handle);
+				record(handle, false);
 		}
-		record(targets->second.depth_stencil);
+		record(targets->second.depth_stencil, true);
 	}
 
 
@@ -287,11 +308,16 @@ namespace ngx_capture
 			return;
 
 		std::lock_guard<std::mutex> lock(mutex_);
+		const uint64_t command_key = reinterpret_cast<uint64_t>(cmd);
+		command_owners_[command_key] = device;
+		auto &command_states = command_resource_states_[command_key];
 		for (uint32_t i = 0; i < count; ++i)
 		{
 			const uint64_t handle = resources[i].handle;
 			if (handle == 0)
 				continue;
+
+			command_states[handle] = static_cast<uint32_t>(new_states[i]);
 
 			// A colour/depth target that becomes shader-readable is likely feeding
 			// a later pass. This is a useful D3D12/Vulkan signal, not proof that it
@@ -433,6 +459,7 @@ namespace ngx_capture
 		std::lock_guard<std::mutex> lock(mutex_);
 		const uint64_t command_key = reinterpret_cast<uint64_t>(cmd);
 		command_targets_.erase(command_key);
+		command_resource_states_.erase(command_key);
 		command_owners_.erase(command_key);
 	}
 
@@ -456,6 +483,7 @@ namespace ngx_capture
 			if (it->second == device)
 			{
 				command_targets_.erase(it->first);
+				command_resource_states_.erase(it->first);
 				it = command_owners_.erase(it);
 			}
 			else
