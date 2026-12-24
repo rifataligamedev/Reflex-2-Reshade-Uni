@@ -7953,6 +7953,7 @@ struct CameraMatrixCandidate
 	uint64_t view_game_took = 0;
 	uint64_t view_arrived_count = 0;
 	uint64_t view_input_sample_us = 0;
+	bool view_input_snapshot_stable = false;
 };
 struct CameraTargetMatrixPair
 {
@@ -7974,6 +7975,7 @@ struct CameraTargetMatrixPair
 	uint64_t view_game_took = 0;
 	uint64_t view_arrived_count = 0;
 	uint64_t view_input_sample_us = 0;
+	bool view_input_snapshot_stable = false;
 };
 struct CameraMouseCalibration
 {
@@ -7981,6 +7983,7 @@ struct CameraMouseCalibration
 	float previous_view[16] = {};
 	uint64_t previous_view_updated_at_ms = 0;
 	uint64_t previous_input_sample_us = 0;
+	bool previous_input_snapshot_stable = false;
 	int64_t previous_mouse_x = 0;
 	int64_t previous_mouse_y = 0;
 	uint64_t previous_game_took = 0;
@@ -8206,10 +8209,16 @@ static void scan_camera_matrix_data(const void *values, uint64_t byte_size,
 			// Snapshot input at the moment this view matrix is observed. The
 			// counters distinguish reports already consumed by the game from
 			// newer reports still waiting in the Raw Input hand-off queue.
+			const uint64_t took_before = g_game_took.load(std::memory_order_acquire);
+			const uint64_t arrived_before = g_arrived_count.load(std::memory_order_acquire);
 			candidate.view_mouse_x = g_mouse_x.load(std::memory_order_acquire);
 			candidate.view_mouse_y = g_mouse_y.load(std::memory_order_acquire);
-			candidate.view_game_took = g_game_took.load(std::memory_order_acquire);
-			candidate.view_arrived_count = g_arrived_count.load(std::memory_order_acquire);
+			const uint64_t took_after = g_game_took.load(std::memory_order_acquire);
+			const uint64_t arrived_after = g_arrived_count.load(std::memory_order_acquire);
+			candidate.view_game_took = took_after;
+			candidate.view_arrived_count = arrived_after;
+			candidate.view_input_snapshot_stable =
+				took_before == took_after && arrived_before == arrived_after && took_after == arrived_after;
 			candidate.view_input_sample_us = now_us();
 		}
 		if (projection_offset >= 0)
@@ -8428,6 +8437,7 @@ namespace ngx_capture
 							pair.view_game_took = matrix.view_game_took;
 							pair.view_arrived_count = matrix.view_arrived_count;
 							pair.view_input_sample_us = matrix.view_input_sample_us;
+							pair.view_input_snapshot_stable = matrix.view_input_snapshot_stable;
 						}
 						if (matrix.has_projection && now >= matrix.projection_updated_at_ms &&
 							now - matrix.projection_updated_at_ms <= 10000 &&
@@ -8455,6 +8465,7 @@ namespace ngx_capture
 						// magnitude without assuming yaw/pitch axes or sensitivity signs.
 						CameraMouseCalibration &calibration = g_camera_mouse_calibration[target_key];
 						if (calibration.has_previous &&
+							pair.view_input_snapshot_stable && calibration.previous_input_snapshot_stable &&
 							pair.view_updated_at_ms > calibration.previous_view_updated_at_ms &&
 							pair.view_updated_at_ms - calibration.previous_view_updated_at_ms <= 250 &&
 							pair.view_input_sample_us > calibration.previous_input_sample_us &&
@@ -8491,6 +8502,7 @@ namespace ngx_capture
 						memcpy(calibration.previous_view, pair.view, sizeof(calibration.previous_view));
 						calibration.previous_view_updated_at_ms = pair.view_updated_at_ms;
 						calibration.previous_input_sample_us = pair.view_input_sample_us;
+						calibration.previous_input_snapshot_stable = pair.view_input_snapshot_stable;
 						calibration.previous_mouse_x = pair.view_mouse_x;
 						calibration.previous_mouse_y = pair.view_mouse_y;
 						calibration.previous_game_took = pair.view_game_took;
