@@ -8559,6 +8559,7 @@ static void on_destroy_camera_device(reshade::api::device *device)
 		{
 			std::lock_guard<std::mutex> hud_lock(g_capture_hud_lock);
 			g_capture_target_queues.clear();
+			g_capture_ui_layer_queues.clear();
 		}
 		g_capture_hudless_valid.store(false, std::memory_order_release);
 		g_capture_hudless_claimed.store(false, std::memory_order_release);
@@ -9383,8 +9384,11 @@ static void capture_hud_destroy_target(reshade::api::device *, reshade::api::res
 	g_capture_target_queues.erase(resource.handle);
 	g_capture_ui_layer_queues.erase(resource.handle);
 	for (auto &entry : g_capture_hud_lists)
-		if (entry.second.target == resource.handle)
+		if (entry.second.target == resource.handle || entry.second.ui_layer.target == resource.handle)
+		{
 			entry.second.target = 0;
+			entry.second.ui_layer = {};
+		}
 }
 
 static void capture_hud_execute(reshade::api::command_queue *queue, reshade::api::command_list *list)
@@ -9399,15 +9403,29 @@ static void capture_hud_execute(reshade::api::command_queue *queue, reshade::api
 	const auto found = g_capture_hud_lists.find(reinterpret_cast<void *>(list_handle));
 	if (found == g_capture_hud_lists.end() || found->second.target == 0)
 		return;
+	const uint64_t now = GetTickCount64();
 	if (g_capture_ui_discovery)
 	{
-		const uint64_t target = found->second.ui_layer.target;
-		if (ui_layer_candidate::is_candidate(found->second.ui_layer) && target != 0)
-			g_capture_ui_layer_queues[target] = CaptureUiLayerQueue{ queue_handle, GetTickCount64(), found->second.ui_layer.alpha_draws };
-		else if (target != 0)
-			g_capture_ui_layer_queues.erase(target);
+		const uint64_t current_target = found->second.target;
+		const uint64_t ui_target = found->second.ui_layer.target;
+		if (ui_layer_candidate::is_candidate(found->second.ui_layer) && ui_target != 0)
+			g_capture_ui_layer_queues[ui_target] = CaptureUiLayerQueue{ queue_handle, now, found->second.ui_layer.alpha_draws };
+		else
+		{
+			if (current_target != 0) g_capture_ui_layer_queues.erase(current_target);
+			if (ui_target != 0 && ui_target != current_target) g_capture_ui_layer_queues.erase(ui_target);
+		}
+		if (g_capture_ui_layer_queues.size() >= 512)
+		{
+			for (auto it = g_capture_ui_layer_queues.begin(); it != g_capture_ui_layer_queues.end();)
+				if (now >= it->second.at_ms && now - it->second.at_ms > 1000)
+					it = g_capture_ui_layer_queues.erase(it);
+				else
+					++it;
+			if (g_capture_ui_layer_queues.size() >= 512)
+				g_capture_ui_layer_queues.erase(g_capture_ui_layer_queues.begin());
+		}
 	}
-	const uint64_t now = GetTickCount64();
 	if (g_capture_target_queues.size() >= 512)
 	{
 		for (auto it = g_capture_target_queues.begin(); it != g_capture_target_queues.end();)
@@ -9945,6 +9963,11 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 				 ui_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && ui_desc.Format != DXGI_FORMAT_B8G8R8A8_TYPELESS &&
 				 ui_desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && ui_desc.Format != DXGI_FORMAT_R16G16B16A16_TYPELESS))
 				continue;
+			D3D12_FEATURE_DATA_FORMAT_SUPPORT ui_format_support = {};
+			ui_format_support.Format = ui_desc.Format;
+			if (FAILED(native_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &ui_format_support, sizeof(ui_format_support))) ||
+				(ui_format_support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) == 0)
+				continue;
 			uint32_t usage = 0;
 			if (!ngx_capture::GetResourceTracker().GetQueueResourceState(device, queue, handle, usage))
 				continue;
@@ -10011,6 +10034,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		{
 			std::lock_guard<std::mutex> hud_lock(g_capture_hud_lock);
 			g_capture_target_queues.clear();
+			g_capture_ui_layer_queues.clear();
 		}
 		g_capture_hudless_valid.store(false, std::memory_order_release);
 		g_capture_hudless_source.store(0, std::memory_order_release);
