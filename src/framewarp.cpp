@@ -97,6 +97,7 @@
 #include <vector>
 
 #include "latewarp.h"
+#include "camera_prediction.h"
 #include "hud_capture_pattern.h"
 #include "resource_tracker.hpp"
 #include "base_cap.h"
@@ -9285,7 +9286,7 @@ static void capture_hud_execute(reshade::api::command_queue *queue, reshade::api
 // is available; the output is still never presented.
 static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	ID3D12Resource *colour, ID3D12Resource *depth, uint32_t width, uint32_t height,
-	const CameraTargetMatrixPair &camera)
+	const CameraTargetMatrixPair &camera, const float *target_view)
 {
 	if (device == nullptr || list == nullptr || colour == nullptr || depth == nullptr ||
 		!camera.has_view || !camera.has_projection)
@@ -9369,12 +9370,12 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 		// never invent a rotation scale or extrapolate from raw counts alone.
 		probe.renderedWorldToView = camera.view;
 		probe.renderedViewToClip = camera.projection;
-		probe.targetWorldToView = camera.view;
+		probe.targetWorldToView = target_view != nullptr ? target_view : camera.view;
 		probe.targetViewToClip = camera.projection;
 		if (g_capture_matrix_map != nullptr)
 		{
-			Latewarp::buildMatrixBuffer(g_capture_matrix_map, camera.view, camera.projection,
-				camera.view, camera.projection);
+			Latewarp::buildMatrixBuffer(g_capture_matrix_map, target_view != nullptr ? target_view : camera.view,
+				camera.projection, camera.view, camera.projection);
 			probe.matrixBuffer = g_capture_matrix_buffer.Get();
 		}
 		const bool evaluated = g_warp.evaluate(list, probe);
@@ -9401,6 +9402,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 
 	SceneTargetPairCandidate pair = {};
 	CameraTargetMatrixPair camera = {};
+	CameraMouseCalibration calibration = {};
 	const uint64_t now = GetTickCount64();
 	{
 		std::lock_guard<std::mutex> lock(g_camera_matrix_lock);
@@ -9421,6 +9423,9 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		const auto found = g_camera_target_matrix_pairs.find(camera_key);
 		if (found != g_camera_target_matrix_pairs.end())
 			camera = found->second;
+		const auto calibration_found = g_camera_mouse_calibration.find(camera_key);
+		if (calibration_found != g_camera_mouse_calibration.end())
+			calibration = calibration_found->second;
 	}
 	if (!pair.native_resources_valid || !pair.colour_resource || !pair.depth_resource ||
 		!g_capture_hudless_valid.load(std::memory_order_acquire) ||
@@ -9434,18 +9439,53 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		now < camera.projection_updated_at_ms || now - camera.projection_updated_at_ms > 10000)
 		return;
 
-	// The matrix snapshot and mouse hand-off must describe the same input
-	// boundary. If reports arrived or were consumed after that snapshot, the
-	// camera may no longer represent the input state for this captured frame.
-	// Defer rather than guessing a mouse-count-to-radian conversion.
+	// Accept newer input only when every report has been consumed and the
+	// camera-to-mouse model has already passed its rolling prediction checks.
+	// Otherwise retain the strict same-input-boundary requirement.
 	const uint64_t input_took_before = g_game_took.load(std::memory_order_acquire);
 	const uint64_t input_arrived_before = g_arrived_count.load(std::memory_order_acquire);
+	const int64_t mouse_x_before = g_mouse_x.load(std::memory_order_acquire);
+	const int64_t mouse_y_before = g_mouse_y.load(std::memory_order_acquire);
 	const uint64_t input_took_after = g_game_took.load(std::memory_order_acquire);
 	const uint64_t input_arrived_after = g_arrived_count.load(std::memory_order_acquire);
+	const int64_t mouse_x_after = g_mouse_x.load(std::memory_order_acquire);
+	const int64_t mouse_y_after = g_mouse_y.load(std::memory_order_acquire);
 	if (input_took_before != input_took_after || input_arrived_before != input_arrived_after ||
-		camera.view_game_took != input_took_after || camera.view_arrived_count != input_arrived_after ||
-		camera.view_game_took != camera.view_arrived_count)
+		mouse_x_before != mouse_x_after || mouse_y_before != mouse_y_after ||
+		input_took_after < camera.view_game_took || input_arrived_after < camera.view_arrived_count ||
+		input_took_after != input_arrived_after || camera.view_game_took != camera.view_arrived_count)
 		return;
+
+	float predicted_view[16] = {};
+	const float *target_view = camera.view;
+	const long double dx_wide = static_cast<long double>(mouse_x_after) - camera.view_mouse_x;
+	const long double dy_wide = static_cast<long double>(mouse_y_after) - camera.view_mouse_y;
+	if (dx_wide != 0.0L || dy_wide != 0.0L)
+	{
+		if (!calibration.prediction_reliable || std::fabs(dx_wide) > 4000.0L || std::fabs(dy_wide) > 4000.0L)
+			return;
+		const int64_t mouse_dx = static_cast<int64_t>(dx_wide);
+		const int64_t mouse_dy = static_cast<int64_t>(dy_wide);
+		double rotation[3] = {};
+		for (int axis = 0; axis < 3; ++axis)
+		{
+			if (mouse_dx != 0)
+			{
+				const CameraMouseAxisCalibration &model = calibration.mouse_x_rotation[axis];
+				if (!model.known || model.trust < 3) return;
+				rotation[axis] += model.radians_per_count * static_cast<double>(mouse_dx);
+			}
+			if (mouse_dy != 0)
+			{
+				const CameraMouseAxisCalibration &model = calibration.mouse_y_rotation[axis];
+				if (!model.known || model.trust < 3) return;
+				rotation[axis] += model.radians_per_count * static_cast<double>(mouse_dy);
+			}
+		}
+		if (!apply_camera_rotation_delta(camera.view, rotation, predicted_view))
+			return;
+		target_view = predicted_view;
+	}
 
 	D3D12_RESOURCE_STATES depth_state;
 	if (!capture_native_state(pair.depth_access, depth_state))
@@ -9546,7 +9586,9 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		return;
 	}
 	capture_ngx_camera_probe(native_device, g_capture_list.Get(), g_capture_colour.Get(),
-		g_capture_depth.Get(), pair.width, pair.height, camera);
+		g_capture_depth.Get(), pair.width, pair.height, camera, target_view);
+	if (target_view != camera.view)
+		logf("Frame Warp: submitted calibrated post-snapshot mouse correction to off-screen NGX evaluation; output was not presented");
 	if (FAILED(g_capture_list->Close()))
 	{
 		g_capture_failed = true;
