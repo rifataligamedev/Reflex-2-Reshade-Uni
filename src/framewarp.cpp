@@ -7993,6 +7993,17 @@ static std::unordered_map<CameraBufferKey, uint64_t, CameraBufferKeyHash> g_came
 static std::unordered_map<CameraBufferKey, CameraMatrixCandidate, CameraBufferKeyHash> g_camera_matrix_candidates;
 static std::unordered_map<CameraBufferKey, CameraTargetMatrixPair, CameraBufferKeyHash> g_camera_target_matrix_pairs;
 static std::unordered_map<CameraBufferKey, SceneTargetPairCandidate, CameraBufferKeyHash> g_scene_target_pairs;
+// A single non-blocking capture slot. If the GPU has not finished its previous
+// copy, this present is skipped rather than waiting or reusing live resources.
+static ComPtr<ID3D12Device> g_capture_device;
+static ComPtr<ID3D12CommandAllocator> g_capture_allocator;
+static ComPtr<ID3D12GraphicsCommandList> g_capture_list;
+static ComPtr<ID3D12Fence> g_capture_fence;
+static ComPtr<ID3D12Resource> g_capture_colour;
+static ComPtr<ID3D12Resource> g_capture_depth;
+static uint64_t g_capture_sent = 0;
+static uint64_t g_capture_signature = 0;
+static bool g_capture_failed = false;
 static std::unordered_set<uint64_t> g_camera_target_correlations;
 static std::unordered_set<uint64_t> g_camera_pair_correlations;
 static std::unordered_set<uint64_t> g_scene_pair_correlations;
@@ -8256,6 +8267,18 @@ static void on_destroy_camera_device(reshade::api::device *device)
 {
 	if (device == nullptr)
 		return;
+	if (g_capture_device.Get() == reinterpret_cast<ID3D12Device *>(device->get_native()))
+	{
+		g_capture_colour.Reset();
+		g_capture_depth.Reset();
+		g_capture_list.Reset();
+		g_capture_allocator.Reset();
+		g_capture_fence.Reset();
+		g_capture_device.Reset();
+		g_capture_sent = 0;
+		g_capture_signature = 0;
+		g_capture_failed = false;
+	}
 	std::lock_guard<std::mutex> lock(g_camera_matrix_lock);
 	for (auto it = g_camera_mapped_buffers.begin(); it != g_camera_mapped_buffers.end();)
 		if (it->first.device == device) it = g_camera_mapped_buffers.erase(it); else ++it;
@@ -8538,6 +8561,214 @@ namespace ngx_capture
 	}
 }
 
+// Convert only the ReShade states we can safely reason about. Unknown or
+// combined states are deliberately rejected; enhanced-barrier layouts are
+// not inferred from a legacy usage value.
+static bool capture_native_state(uint32_t usage, D3D12_RESOURCE_STATES &state)
+{
+	using U = reshade::api::resource_usage;
+	switch (static_cast<U>(usage))
+	{
+	case U::general: state = D3D12_RESOURCE_STATE_COMMON; return true;
+	case U::present: state = D3D12_RESOURCE_STATE_PRESENT; return true;
+	case U::shader_resource:
+		state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+		return true;
+	case U::render_target: state = D3D12_RESOURCE_STATE_RENDER_TARGET; return true;
+	case U::depth_stencil:
+	case U::depth_stencil_write: state = D3D12_RESOURCE_STATE_DEPTH_WRITE; return true;
+	case U::depth_stencil_read: state = D3D12_RESOURCE_STATE_DEPTH_READ; return true;
+	case U::unordered_access: state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; return true;
+	case U::copy_source: state = D3D12_RESOURCE_STATE_COPY_SOURCE; return true;
+	case U::copy_dest: state = D3D12_RESOURCE_STATE_COPY_DEST; return true;
+	default: return false;
+	}
+}
+
+static ComPtr<ID3D12Resource> make_capture_texture(ID3D12Device *device, DXGI_FORMAT format, uint64_t width, uint32_t height)
+{
+	if (device == nullptr || format == DXGI_FORMAT_UNKNOWN || width == 0 || height == 0)
+		return nullptr;
+	D3D12_HEAP_PROPERTIES heap = {};
+	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	D3D12_RESOURCE_DESC desc = {};
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	desc.Width = width;
+	desc.Height = height;
+	desc.DepthOrArraySize = 1;
+	desc.MipLevels = 1;
+	desc.Format = format;
+	desc.SampleDesc.Count = 1;
+	ComPtr<ID3D12Resource> resource;
+	if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, nullptr,
+			IID_PPV_ARGS(&resource))))
+		return nullptr;
+	return resource;
+}
+
+static bool copy_capture_texture(ID3D12GraphicsCommandList *list, ID3D12Resource *source,
+	ID3D12Resource *destination, D3D12_RESOURCE_STATES source_state)
+{
+	if (list == nullptr || source == nullptr || destination == nullptr)
+		return false;
+	const bool already_copy_source = source_state == D3D12_RESOURCE_STATE_COPY_SOURCE;
+	D3D12_RESOURCE_BARRIER to[2] = {
+		transition(destination, REST, D3D12_RESOURCE_STATE_COPY_DEST),
+		transition(source, source_state, D3D12_RESOURCE_STATE_COPY_SOURCE)
+	};
+	D3D12_RESOURCE_BARRIER back[2] = {
+		transition(destination, D3D12_RESOURCE_STATE_COPY_DEST, REST),
+		transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, source_state)
+	};
+	list->ResourceBarrier(already_copy_source ? 1 : 2, to);
+	list->CopyResource(destination, source);
+	list->ResourceBarrier(already_copy_source ? 1 : 2, back);
+	return true;
+}
+
+// Capture the selected pair on the game's own direct queue. Copies stay on
+// the GPU, source states are restored, and a fence prevents allocator or
+// destination reuse while the previous capture is still running.
+static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api::device *device)
+{
+	if (!g_capture_discovery || queue == nullptr || device == nullptr ||
+		device->get_api() != reshade::api::device_api::d3d12)
+		return;
+
+	SceneTargetPairCandidate pair = {};
+	const uint64_t now = GetTickCount64();
+	{
+		std::lock_guard<std::mutex> lock(g_camera_matrix_lock);
+		for (const auto &entry : g_scene_target_pairs)
+		{
+			const SceneTargetPairCandidate &candidate = entry.second;
+			if (entry.first.device != device || !candidate.native_resources_valid ||
+				!candidate.colour_usage_known || !candidate.depth_usage_known ||
+				now < candidate.observed_at_ms || now - candidate.observed_at_ms > 250)
+				continue;
+			if (pair.observed_at_ms < candidate.observed_at_ms)
+				pair = candidate;
+		}
+	}
+	if (!pair.native_resources_valid || !pair.colour_resource || !pair.depth_resource)
+		return;
+
+	D3D12_RESOURCE_STATES colour_state, depth_state;
+	if (!capture_native_state(pair.colour_access, colour_state) ||
+		!capture_native_state(pair.depth_access, depth_state))
+		return;
+
+	ID3D12CommandQueue *native_queue = reinterpret_cast<ID3D12CommandQueue *>(queue->get_native());
+	ID3D12Device *native_device = reinterpret_cast<ID3D12Device *>(device->get_native());
+	if (native_queue == nullptr || native_device == nullptr)
+		return;
+
+	if (g_capture_device.Get() != native_device)
+	{
+		g_capture_colour.Reset();
+		g_capture_depth.Reset();
+		g_capture_list.Reset();
+		g_capture_allocator.Reset();
+		g_capture_fence.Reset();
+		g_capture_device = native_device;
+		g_capture_sent = 0;
+		g_capture_failed = false;
+	}
+	if (g_capture_failed)
+		return;
+
+	if (g_capture_list == nullptr)
+	{
+		if (FAILED(native_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_capture_allocator))) ||
+			FAILED(native_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_capture_fence))))
+		{
+			g_capture_failed = true;
+			return;
+		}
+		t_making_list = true;
+		const HRESULT made = native_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+			g_capture_allocator.Get(), nullptr, IID_PPV_ARGS(&g_capture_list));
+		t_making_list = false;
+		if (FAILED(made) || FAILED(g_capture_list->Close()))
+		{
+			g_capture_failed = true;
+			return;
+		}
+	}
+
+	// Never stall the game's present thread waiting for our previous copy.
+	if (g_capture_fence->GetCompletedValue() < g_capture_sent)
+		return;
+
+	ID3D12Resource *colour_source = pair.colour_resource.Get();
+	ID3D12Resource *depth_source = pair.depth_resource.Get();
+	const D3D12_RESOURCE_DESC colour_desc = colour_source->GetDesc();
+	const D3D12_RESOURCE_DESC depth_desc = depth_source->GetDesc();
+	DXGI_FORMAT colour_format = readable(colour_desc.Format);
+	DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
+	switch (depth_desc.Format)
+	{
+	case DXGI_FORMAT_R32_TYPELESS:
+	case DXGI_FORMAT_D32_FLOAT:
+	case DXGI_FORMAT_R32_FLOAT: depth_format = DXGI_FORMAT_R32_FLOAT; break;
+	case DXGI_FORMAT_R16_TYPELESS:
+	case DXGI_FORMAT_D16_UNORM:
+	case DXGI_FORMAT_R16_UNORM: depth_format = DXGI_FORMAT_R16_UNORM; break;
+	default: return; // Unknown depth encodings are not guessed.
+	}
+
+	const bool resize = g_capture_colour == nullptr || g_capture_depth == nullptr ||
+		g_capture_colour->GetDesc().Width != colour_desc.Width ||
+		g_capture_colour->GetDesc().Height != colour_desc.Height ||
+		g_capture_colour->GetDesc().Format != colour_format ||
+		g_capture_depth->GetDesc().Format != depth_format;
+	if (resize)
+	{
+		g_capture_colour = make_capture_texture(native_device, colour_format, colour_desc.Width, colour_desc.Height);
+		g_capture_depth = make_capture_texture(native_device, depth_format, depth_desc.Width, depth_desc.Height);
+		if (!g_capture_colour || !g_capture_depth)
+		{
+			g_capture_colour.Reset();
+			g_capture_depth.Reset();
+			return;
+		}
+	}
+
+	if (FAILED(g_capture_allocator->Reset()) || FAILED(g_capture_list->Reset(g_capture_allocator.Get(), nullptr)))
+		return;
+	if (!copy_capture_texture(g_capture_list.Get(), colour_source, g_capture_colour.Get(), colour_state) ||
+		!copy_capture_texture(g_capture_list.Get(), depth_source, g_capture_depth.Get(), depth_state) ||
+		FAILED(g_capture_list->Close()))
+	{
+		g_capture_failed = true;
+		return;
+	}
+	ID3D12CommandList *lists[] = {g_capture_list.Get()};
+	native_queue->ExecuteCommandLists(1, lists);
+	const uint64_t signal = g_capture_sent + 1;
+	if (FAILED(native_queue->Signal(g_capture_fence.Get(), signal)))
+	{
+		g_capture_failed = true;
+		return;
+	}
+	g_capture_sent = signal;
+
+	uint64_t signature = pair.colour_handle ^ (pair.depth_handle + 0x9e3779b97f4a7c15ull);
+	signature ^= signature >> 30; signature *= 0xbf58476d1ce4e5b9ull;
+	signature ^= signature >> 27; signature *= 0x94d049bb133111ebull;
+	signature ^= signature >> 31;
+	if (signature != g_capture_signature)
+	{
+		g_capture_signature = signature;
+		char message[256] = {};
+		snprintf(message, sizeof(message),
+			"Frame Warp: submitted GPU-only scene capture (%ux%u; colour format %u, depth format %u); fence %llu",
+			pair.width, pair.height, static_cast<unsigned>(colour_format), static_cast<unsigned>(depth_format),
+			static_cast<unsigned long long>(signal));
+		reshade::log::message(reshade::log::level::info, message);
+	}
+}
+
 static void on_push_constants(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
 	reshade::api::pipeline_layout layout, uint32_t layout_param, uint32_t first,
 	uint32_t count, const void *values)
@@ -8700,6 +8931,7 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 			}
 		}
 	}
+	capture_scene_pair(queue, swapchain->get_device());
 	rec_flush();
 	// When the game began to simulate the frame being presented (once a frame).
 	static uint32_t last = 0xFFFFFFFFu;
