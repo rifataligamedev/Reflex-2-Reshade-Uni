@@ -99,6 +99,13 @@ namespace ngx_capture
 		void BindConstantBuffers(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
 		                         reshade::api::pipeline_layout layout, uint32_t layout_param,
 		                         const reshade::api::descriptor_table_update &update);
+		void UpdateConstantBufferDescriptors(reshade::api::device *device, uint32_t count,
+		                                     const reshade::api::descriptor_table_update *updates);
+		void CopyConstantBufferDescriptors(reshade::api::device *device, uint32_t count,
+		                                   const reshade::api::descriptor_table_copy *copies);
+		void BindDescriptorTables(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
+		                          reshade::api::pipeline_layout layout, uint32_t first, uint32_t count,
+		                          const reshade::api::descriptor_table *tables);
 		void RecordBarrier(reshade::api::command_list *cmd, uint32_t count,
 		                   const reshade::api::resource *resources,
 		                   const reshade::api::resource_usage *old_states,
@@ -115,6 +122,7 @@ namespace ngx_capture
 		std::mutex mutex_;
 		std::unordered_map<ResourceKey, ResourceInfo, ResourceKeyHash> resources_;
 		std::unordered_map<ResourceKey, ResourceViewInfo, ResourceKeyHash> views_;
+		std::unordered_map<ResourceKey, std::unordered_map<uint64_t, uint64_t>, ResourceKeyHash> descriptor_table_constant_buffers_;
 		std::unordered_map<uint64_t, CommandTargets> command_targets_;
 		std::unordered_map<uint64_t, reshade::api::device *> command_owners_;
 		// Explicit resource states are command-list-local: different lists can be
@@ -144,6 +152,13 @@ namespace ngx_capture
 	void OnPushDescriptors(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
 	                      reshade::api::pipeline_layout layout, uint32_t layout_param,
 	                      const reshade::api::descriptor_table_update &update);
+	void OnUpdateDescriptorTables(reshade::api::device *device, uint32_t count,
+	                              const reshade::api::descriptor_table_update *updates);
+	void OnCopyDescriptorTables(reshade::api::device *device, uint32_t count,
+	                            const reshade::api::descriptor_table_copy *copies);
+	void OnBindDescriptorTables(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
+	                            reshade::api::pipeline_layout layout, uint32_t first, uint32_t count,
+	                            const reshade::api::descriptor_table *tables);
 	void OnBarrier(reshade::api::command_list *cmd, uint32_t count,
 	               const reshade::api::resource *resources,
 	               const reshade::api::resource_usage *old_states,
