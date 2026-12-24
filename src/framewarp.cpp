@@ -9537,11 +9537,22 @@ static bool capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 
 	D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {};
 	support.Format = colour_desc.Format;
+	const UINT required_colour_support = D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE |
+		D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
 	if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
-		(support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) == 0)
+		(support.Support1 & required_colour_support) != required_colour_support)
 	{
-		logf("Frame Warp: NGX capture probe skipped; captured colour format %u cannot be used as a typed UAV",
+		logf("Frame Warp: NGX capture probe skipped; colour format %u lacks shader-sample or typed-UAV support",
 			static_cast<unsigned>(colour_desc.Format));
+		return false;
+	}
+	D3D12_FEATURE_DATA_FORMAT_SUPPORT depth_support = {};
+	depth_support.Format = depth_desc.Format;
+	if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &depth_support, sizeof(depth_support))) ||
+		(depth_support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) == 0)
+	{
+		logf("Frame Warp: NGX capture probe skipped; depth format %u lacks shader-sample support",
+			static_cast<unsigned>(depth_desc.Format));
 		return false;
 	}
 
