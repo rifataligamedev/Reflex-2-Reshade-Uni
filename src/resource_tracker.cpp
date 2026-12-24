@@ -68,7 +68,7 @@ namespace ngx_capture
 		if (pending_reads != pending_frame_shader_reads_.end())
 			pending_reads->second.erase(resource.handle);
 		for (auto it = views_.begin(); it != views_.end();)
-			if (it->first.device == device && it->second == resource.handle)
+			if (it->first.device == device && it->second.resource_handle == resource.handle)
 				it = views_.erase(it);
 			else
 				++it;
@@ -84,12 +84,16 @@ namespace ngx_capture
 		}
 	}
 
-	void ResourceTracker::RegisterView(reshade::api::device *device, reshade::api::resource resource, reshade::api::resource_view view)
+	void ResourceTracker::RegisterView(reshade::api::device *device, reshade::api::resource resource,
+	                                   reshade::api::resource_usage usage_type,
+	                                   const reshade::api::resource_view_desc &desc,
+	                                   reshade::api::resource_view view)
 	{
 		if (device == nullptr || resource.handle == 0 || view.handle == 0)
 			return;
 		std::lock_guard<std::mutex> lock(mutex_);
-		views_[ResourceKey{ device, view.handle }] = resource.handle;
+		views_[ResourceKey{ device, view.handle }] = ResourceViewInfo{
+			resource.handle, static_cast<uint32_t>(usage_type), static_cast<uint32_t>(desc.format) };
 	}
 
 	void ResourceTracker::UnregisterView(reshade::api::device *device, reshade::api::resource_view view)
@@ -136,11 +140,19 @@ namespace ngx_capture
 			return 0;
 
 		uint64_t resource_handle = 0;
+		uint32_t view_format = 0;
 		const auto view_it = views_.find(ResourceKey{ device, view.handle });
 		if (view_it != views_.end())
-			resource_handle = view_it->second;
+		{
+			resource_handle = view_it->second.resource_handle;
+			view_format = view_it->second.format;
+		}
 		else
+		{
 			resource_handle = device->get_resource_from_view(view).handle;
+			if (resource_handle != 0)
+				view_format = static_cast<uint32_t>(device->get_resource_view_desc(view).format);
+		}
 		if (resource_handle == 0)
 			return 0;
 
@@ -172,11 +184,13 @@ namespace ngx_capture
 		if (depth_stencil)
 		{
 			it->second.is_depth_stencil = true;
+			it->second.depth_stencil_view_format = view_format;
 			LogFirstUse(it->second, true);
 		}
 		else
 		{
 			it->second.is_render_target = true;
+			it->second.render_target_view_format = view_format;
 			LogFirstUse(it->second, false);
 		}
 		return resource_handle;
@@ -457,9 +471,12 @@ namespace ngx_capture
 		GetResourceTracker().Unregister(device, resource);
 	}
 
-	void OnInitResourceView(reshade::api::device *device, reshade::api::resource resource, reshade::api::resource_usage, const reshade::api::resource_view_desc &, reshade::api::resource_view view)
+	void OnInitResourceView(reshade::api::device *device, reshade::api::resource resource,
+	                        reshade::api::resource_usage usage_type,
+	                        const reshade::api::resource_view_desc &desc,
+	                        reshade::api::resource_view view)
 	{
-		GetResourceTracker().RegisterView(device, resource, view);
+		GetResourceTracker().RegisterView(device, resource, usage_type, desc, view);
 	}
 
 	void OnDestroyResourceView(reshade::api::device *device, reshade::api::resource_view view)
