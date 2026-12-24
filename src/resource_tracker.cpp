@@ -378,7 +378,9 @@ namespace ngx_capture
 			return;
 		if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::shader_stage::all_graphics)) == 0)
 			return;
-		const bool is_view_array = update.type == reshade::api::descriptor_type::shader_resource_view;
+		const bool is_view_array =
+			update.type == reshade::api::descriptor_type::shader_resource_view ||
+			update.type == reshade::api::descriptor_type::buffer_shader_resource_view;
 		const bool is_sampler_view_array = update.type == reshade::api::descriptor_type::sampler_with_resource_view;
 		if (!is_view_array && !is_sampler_view_array)
 			return;
