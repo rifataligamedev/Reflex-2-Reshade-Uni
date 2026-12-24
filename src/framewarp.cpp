@@ -8600,6 +8600,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 		say("Frame Warp: opt-in capture discovery is tracking draws to bound colour/depth targets");
 	}
 	reshade::register_event<reshade::addon_event::reset_command_list>(ngx_capture::OnResetCommandList);
+	reshade::register_event<reshade::addon_event::destroy_command_list>(ngx_capture::OnResetCommandList);
 	reshade::register_event<reshade::addon_event::destroy_device>(ngx_capture::OnDestroyDevice);
 	{
 		wchar_t value[8] = L"";
