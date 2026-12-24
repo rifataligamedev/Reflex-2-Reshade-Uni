@@ -8392,8 +8392,7 @@ namespace ngx_capture
 								"Frame Warp: paired normalized view/projection candidates for colour target 0x%llX (view CB 0x%llX, projection CB 0x%llX); view refreshed within 250 ms, projection within 10 s; camera semantics remain unverified",
 								static_cast<unsigned long long>(observation.target_handle),
 								static_cast<unsigned long long>(pair.view_buffer),
-								static_cast<unsigned long long>(pair.projection_buffer),
-								"row-major", "row-major");
+								static_cast<unsigned long long>(pair.projection_buffer));
 							messages.emplace_back(message);
 						}
 					}
