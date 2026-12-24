@@ -7980,6 +7980,13 @@ struct SceneTargetPairCandidate
 	uint64_t view_buffer = 0;
 	uint64_t projection_buffer = 0;
 	uint64_t observed_at_ms = 0;
+	// Hold native resources while this candidate is cached. Handles alone can
+	// become stale or be reused after the game's resource-destroy callback.
+	ComPtr<ID3D12Resource> colour_resource;
+	ComPtr<ID3D12Resource> depth_resource;
+	bool native_resources_valid = false;
+	bool colour_usage_known = false;
+	bool depth_usage_known = false;
 };
 static std::unordered_map<CameraBufferKey, CameraMappedBuffer, CameraBufferKeyHash> g_camera_mapped_buffers;
 static std::unordered_map<CameraBufferKey, uint64_t, CameraBufferKeyHash> g_camera_buffer_scan_times;
@@ -8456,6 +8463,43 @@ namespace ngx_capture
 				scene_pair.view_buffer = matrix_pair.view_buffer;
 				scene_pair.projection_buffer = matrix_pair.projection_buffer;
 				scene_pair.observed_at_ms = now;
+				scene_pair.colour_usage_known = colour.queue_state_known;
+				scene_pair.depth_usage_known = best_depth->queue_state_known;
+				// Resolve and retain the actual D3D12 objects while ReShade is
+				// reporting this live pair. Do not trust a cached integer handle:
+				// resource handles may be recycled after destruction.
+				if (device->get_api() == reshade::api::device_api::d3d12)
+				{
+					ID3D12Device *native_device = reinterpret_cast<ID3D12Device *>(device->get_native());
+					ID3D12Resource *native_colour = reinterpret_cast<ID3D12Resource *>(colour.target_handle);
+					ID3D12Resource *native_depth = reinterpret_cast<ID3D12Resource *>(best_depth->target_handle);
+					if (native_device != nullptr && native_colour != nullptr && native_depth != nullptr)
+					{
+						const D3D12_RESOURCE_DESC colour_desc = native_colour->GetDesc();
+						const D3D12_RESOURCE_DESC depth_desc = native_depth->GetDesc();
+						ComPtr<ID3D12Device> colour_owner, depth_owner;
+						const bool same_device =
+							SUCCEEDED(native_colour->GetDevice(IID_PPV_ARGS(&colour_owner))) &&
+							SUCCEEDED(native_depth->GetDevice(IID_PPV_ARGS(&depth_owner))) &&
+							colour_owner.Get() == native_device && depth_owner.Get() == native_device;
+						const bool valid_textures =
+							colour_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+							depth_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+							colour_desc.Width == colour.width && depth_desc.Width == colour.width &&
+							colour_desc.Height == colour.height && depth_desc.Height == colour.height &&
+							colour_desc.DepthOrArraySize == 1 && depth_desc.DepthOrArraySize == 1 &&
+							colour_desc.MipLevels == 1 && depth_desc.MipLevels == 1 &&
+							colour_desc.SampleDesc.Count == 1 && depth_desc.SampleDesc.Count == 1 &&
+							(colour_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 &&
+							(depth_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+						if (same_device && valid_textures)
+						{
+							scene_pair.colour_resource = native_colour;
+							scene_pair.depth_resource = native_depth;
+							scene_pair.native_resources_valid = true;
+						}
+					}
+				}
 				if (g_scene_target_pairs.size() >= 256 &&
 					g_scene_target_pairs.find(colour_key) == g_scene_target_pairs.end())
 					g_scene_target_pairs.erase(g_scene_target_pairs.begin());
@@ -8472,12 +8516,15 @@ namespace ngx_capture
 					g_scene_pair_correlations.clear();
 				if (g_scene_pair_correlations.insert(signature).second)
 				{
-					char message[384] = {};
+					char message[448] = {};
 					snprintf(message, sizeof(message),
-						"Frame Warp: matched colour/depth candidates 0x%llX + 0x%llX (%ux%u; colour view %u, depth view %u; shared view CB 0x%llX); scene suitability remains unverified",
+						"Frame Warp: matched colour/depth candidates 0x%llX + 0x%llX (%ux%u; native D3D12 pair %s, queue usage %s/%s; colour view %u, depth view %u; shared view CB 0x%llX); copy state and scene suitability remain unverified",
 						static_cast<unsigned long long>(scene_pair.colour_handle),
 						static_cast<unsigned long long>(scene_pair.depth_handle),
 						scene_pair.width, scene_pair.height,
+						scene_pair.native_resources_valid ? "validated" : "not validated",
+						scene_pair.colour_usage_known ? "known" : "unknown",
+						scene_pair.depth_usage_known ? "known" : "unknown",
 						scene_pair.colour_view_format, scene_pair.depth_view_format,
 						static_cast<unsigned long long>(scene_pair.view_buffer));
 					messages.emplace_back(message);
