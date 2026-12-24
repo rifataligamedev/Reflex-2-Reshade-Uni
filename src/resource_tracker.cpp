@@ -33,6 +33,7 @@ namespace ngx_capture
 
 		ResourceInfo info = {};
 		info.handle = resource.handle;
+		info.resource_type = static_cast<uint32_t>(desc.type);
 		info.is_texture = desc.type != reshade::api::resource_type::buffer;
 		info.usage = static_cast<uint32_t>(desc.usage);
 		info.is_render_target = HasUsage(desc.usage, reshade::api::resource_usage::render_target);
@@ -1033,6 +1034,17 @@ namespace ngx_capture
 				TargetBufferObservation observation;
 				observation.target_handle = info.handle;
 				observation.depth_stencil = depth_stencil;
+				observation.resource_type = info.resource_type;
+				observation.width = info.width;
+				observation.height = info.height;
+				observation.depth_or_layers = info.depth_or_layers;
+				observation.mip_levels = info.mip_levels;
+				observation.samples = info.samples;
+				observation.resource_format = info.format;
+				observation.view_format = depth_stencil
+					? info.depth_stencil_view_format : info.render_target_view_format;
+				observation.usage = info.usage;
+				observation.draw_calls = info.last_frame_draw_calls;
 				const auto submitted = submitted_resource_states.find(info.handle);
 				if (submitted != submitted_resource_states.end())
 				{
