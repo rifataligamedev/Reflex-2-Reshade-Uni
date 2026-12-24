@@ -67,6 +67,17 @@ namespace ngx_capture
 		auto pending_reads = pending_frame_shader_reads_.find(device);
 		if (pending_reads != pending_frame_shader_reads_.end())
 			pending_reads->second.erase(resource.handle);
+		auto pending_links = pending_frame_target_constant_buffers_.find(device);
+		if (pending_links != pending_frame_target_constant_buffers_.end())
+		{
+			pending_links->second.erase(resource.handle);
+			for (auto &target : pending_links->second)
+				target.second.erase(resource.handle);
+		}
+		for (auto &command : command_constant_buffers_)
+			command.second.erase(std::remove_if(command.second.begin(), command.second.end(),
+				[&](const CommandConstantBufferBinding &binding) { return binding.resource_handle == resource.handle; }),
+				command.second.end());
 		for (auto it = views_.begin(); it != views_.end();)
 			if (it->first.device == device && it->second.resource_handle == resource.handle)
 				it = views_.erase(it);
@@ -231,6 +242,58 @@ namespace ngx_capture
 		command_owners_[command_key] = device;
 	}
 
+
+	void ResourceTracker::BindConstantBuffers(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
+	                                          reshade::api::pipeline_layout layout, uint32_t layout_param,
+	                                          const reshade::api::descriptor_table_update &update)
+	{
+		if (cmd == nullptr || update.descriptors == nullptr || update.count == 0)
+			return;
+		if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::shader_stage::all_graphics)) == 0)
+			return;
+		if (update.type != reshade::api::descriptor_type::constant_buffer &&
+			update.type != reshade::api::descriptor_type::constant_buffer_with_dynamic_offset)
+			return;
+
+		reshade::api::device *device = cmd->get_device();
+		if (device == nullptr)
+			return;
+
+		const auto *ranges = static_cast<const reshade::api::buffer_range *>(update.descriptors);
+		const uint32_t count = update.count > 256 ? 256 : update.count;
+		const uint64_t command_key = reinterpret_cast<uint64_t>(cmd);
+
+		std::lock_guard<std::mutex> lock(mutex_);
+		command_owners_[command_key] = device;
+		auto &bindings = command_constant_buffers_[command_key];
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			const uint32_t array_index = update.array_offset + i;
+			auto existing = std::find_if(bindings.begin(), bindings.end(),
+				[&](const CommandConstantBufferBinding &binding)
+				{
+					return binding.stages == static_cast<uint32_t>(stages) &&
+						binding.layout == layout.handle &&
+						binding.layout_param == layout_param &&
+						binding.binding == update.binding &&
+						binding.array_offset == array_index;
+				});
+
+			CommandConstantBufferBinding binding = {};
+			binding.stages = static_cast<uint32_t>(stages);
+			binding.layout = layout.handle;
+			binding.layout_param = layout_param;
+			binding.binding = update.binding;
+			binding.array_offset = array_index;
+			binding.resource_handle = ranges[i].buffer.handle;
+
+			if (existing != bindings.end())
+				*existing = binding;
+			else if (bindings.size() < 1024)
+				bindings.push_back(binding);
+		}
+	}
+
 	void ResourceTracker::RecordDraw(reshade::api::command_list *cmd)
 	{
 		if (cmd == nullptr)
@@ -245,6 +308,7 @@ namespace ngx_capture
 		if (targets == command_targets_.end())
 			return;
 		const auto states = command_resource_states_.find(command_key);
+		const auto bound_constant_buffers = command_constant_buffers_.find(command_key);
 
 		auto record = [&](uint64_t handle, bool depth_stencil)
 		{
@@ -281,6 +345,32 @@ namespace ngx_capture
 			reshade::log::message(reshade::log::level::info, message);
 		};
 
+		auto associate_constant_buffers = [&](uint64_t target_handle)
+		{
+			if (target_handle == 0 || bound_constant_buffers == command_constant_buffers_.end())
+				return;
+			auto &links = pending_frame_target_constant_buffers_[device][target_handle];
+			for (const CommandConstantBufferBinding &binding : bound_constant_buffers->second)
+			{
+				const uint64_t buffer_handle = binding.resource_handle;
+				if (buffer_handle == 0)
+					continue;
+				const auto buffer = resources_.find(ResourceKey{ device, buffer_handle });
+				if (buffer == resources_.end() || buffer->second.is_texture ||
+					!HasUsage(static_cast<reshade::api::resource_usage>(buffer->second.usage),
+					          reshade::api::resource_usage::constant_buffer))
+					continue;
+				auto link = links.find(buffer_handle);
+				if (link == links.end())
+				{
+					if (links.size() >= 128)
+						continue;
+					link = links.emplace(buffer_handle, 0).first;
+				}
+				++link->second;
+			}
+		};
+
 		for (size_t i = 0; i < targets->second.render_targets.size(); ++i)
 		{
 			const uint64_t handle = targets->second.render_targets[i];
@@ -288,9 +378,13 @@ namespace ngx_capture
 			for (size_t j = 0; j < i; ++j)
 				if (targets->second.render_targets[j] == handle) { duplicate = true; break; }
 			if (!duplicate)
+			{
 				record(handle, false);
+				associate_constant_buffers(handle);
+			}
 		}
 		record(targets->second.depth_stencil, true);
+		associate_constant_buffers(targets->second.depth_stencil);
 	}
 
 
@@ -353,6 +447,7 @@ namespace ngx_capture
 		// may run concurrently and must not be cleared while this snapshot is processed.
 		std::unordered_map<uint64_t, uint64_t> frame_draws;
 		std::unordered_set<uint64_t> frame_shader_reads;
+		std::unordered_map<uint64_t, std::unordered_map<uint64_t, uint64_t>> frame_target_constant_buffers;
 		uint64_t frame = 0;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
@@ -363,6 +458,9 @@ namespace ngx_capture
 			const auto pending_reads = pending_frame_shader_reads_.find(device);
 			if (pending_reads != pending_frame_shader_reads_.end())
 				frame_shader_reads.swap(pending_reads->second);
+			const auto pending_links = pending_frame_target_constant_buffers_.find(device);
+			if (pending_links != pending_frame_target_constant_buffers_.end())
+				frame_target_constant_buffers.swap(pending_links->second);
 		}
 		if (frame_draws.empty())
 			return;
@@ -437,6 +535,26 @@ namespace ngx_capture
 					info.render_target_view_format, info.samples,
 					static_cast<unsigned long long>(info.last_frame_draw_calls));
 				reshade::log::message(reshade::log::level::info, message);
+				const auto linked = frame_target_constant_buffers.find(info.handle);
+				if (linked != frame_target_constant_buffers.end() && !linked->second.empty())
+				{
+					std::vector<std::pair<uint64_t, uint64_t>> ranked_buffers(linked->second.begin(), linked->second.end());
+					std::sort(ranked_buffers.begin(), ranked_buffers.end(),
+						[](const auto &a, const auto &b) { return a.second > b.second; });
+					char buffers_message[384] = {};
+					size_t used = static_cast<size_t>(snprintf(buffers_message, sizeof(buffers_message),
+						"Frame Warp: constant buffers used by colour target 0x%llX:",
+						static_cast<unsigned long long>(info.handle)));
+					for (size_t n = 0; n < ranked_buffers.size() && n < 6 && used < sizeof(buffers_message); ++n)
+					{
+						const int written = snprintf(buffers_message + used, sizeof(buffers_message) - used,
+							" 0x%llX(%llu)", static_cast<unsigned long long>(ranked_buffers[n].first),
+							static_cast<unsigned long long>(ranked_buffers[n].second));
+						if (written <= 0) break;
+						used += static_cast<size_t>(written);
+					}
+					reshade::log::message(reshade::log::level::info, buffers_message);
+				}
 			}
 			if (info.seen_as_depth_stencil && !info.reported_depth_stencil_candidate)
 			{
@@ -448,6 +566,26 @@ namespace ngx_capture
 					info.depth_stencil_view_format, info.samples,
 					static_cast<unsigned long long>(info.last_frame_draw_calls));
 				reshade::log::message(reshade::log::level::info, message);
+				const auto linked = frame_target_constant_buffers.find(info.handle);
+				if (linked != frame_target_constant_buffers.end() && !linked->second.empty())
+				{
+					std::vector<std::pair<uint64_t, uint64_t>> ranked_buffers(linked->second.begin(), linked->second.end());
+					std::sort(ranked_buffers.begin(), ranked_buffers.end(),
+						[](const auto &a, const auto &b) { return a.second > b.second; });
+					char buffers_message[384] = {};
+					size_t used = static_cast<size_t>(snprintf(buffers_message, sizeof(buffers_message),
+						"Frame Warp: constant buffers used by depth target 0x%llX:",
+						static_cast<unsigned long long>(info.handle)));
+					for (size_t n = 0; n < ranked_buffers.size() && n < 6 && used < sizeof(buffers_message); ++n)
+					{
+						const int written = snprintf(buffers_message + used, sizeof(buffers_message) - used,
+							" 0x%llX(%llu)", static_cast<unsigned long long>(ranked_buffers[n].first),
+							static_cast<unsigned long long>(ranked_buffers[n].second));
+						if (written <= 0) break;
+						used += static_cast<size_t>(written);
+					}
+					reshade::log::message(reshade::log::level::info, buffers_message);
+				}
 			}
 		}
 	}
@@ -460,6 +598,7 @@ namespace ngx_capture
 		const uint64_t command_key = reinterpret_cast<uint64_t>(cmd);
 		command_targets_.erase(command_key);
 		command_resource_states_.erase(command_key);
+		command_constant_buffers_.erase(command_key);
 		command_owners_.erase(command_key);
 	}
 
@@ -476,6 +615,7 @@ namespace ngx_capture
 		for (auto it = views_.begin(); it != views_.end();)
 			if (it->first.device == device) it = views_.erase(it); else ++it;
 		pending_frame_draws_.erase(device);
+		pending_frame_target_constant_buffers_.erase(device);
 		frame_counters_.erase(device);
 		pending_frame_shader_reads_.erase(device);
 		for (auto it = command_owners_.begin(); it != command_owners_.end();)
@@ -484,6 +624,7 @@ namespace ngx_capture
 			{
 				command_targets_.erase(it->first);
 				command_resource_states_.erase(it->first);
+				command_constant_buffers_.erase(it->first);
 				it = command_owners_.erase(it);
 			}
 			else
@@ -538,6 +679,13 @@ namespace ngx_capture
 	{
 		GetResourceTracker().RecordDraw(cmd);
 		return false;
+	}
+
+	void OnPushDescriptors(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
+	                      reshade::api::pipeline_layout layout, uint32_t layout_param,
+	                      const reshade::api::descriptor_table_update &update)
+	{
+		GetResourceTracker().BindConstantBuffers(cmd, stages, layout, layout_param, update);
 	}
 
 	void OnBarrier(reshade::api::command_list *cmd, uint32_t count,
