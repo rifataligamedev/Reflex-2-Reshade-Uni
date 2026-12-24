@@ -99,7 +99,8 @@
 #include "latewarp.h"
 #include "camera_prediction.h"
 #include "d3d12_capture_validation.h"
-#include "hud_capture_pattern.h"\n#include "ui_layer_candidate.h"
+#include "hud_capture_pattern.h"
+#include "ui_layer_candidate.h"
 #include "resource_tracker.hpp"
 #include "base_cap.h"
 #include "pc_latency.h"
@@ -7909,7 +7910,8 @@ static void shot_write()
 	say("Frame Warp: a picture of the screen is written next to the add-on (framewarp-shot.bmp, %ux%u)", width, height);
 }
 
-static bool g_capture_discovery = false;\nstatic bool g_capture_ui_discovery = false;
+static bool g_capture_discovery = false;
+static bool g_capture_ui_discovery = false;
 
 // Camera matrices are not exposed directly by ReShade. In opt-in discovery
 // mode, inspect CPU-visible constant data for common 4x4 view/projection shapes.

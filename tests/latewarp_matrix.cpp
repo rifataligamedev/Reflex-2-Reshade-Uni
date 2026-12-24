@@ -1,7 +1,8 @@
 #include "latewarp.h"
 #include "hud_capture_pattern.h"
 #include "camera_prediction.h"
-#include "d3d12_capture_validation.h"\n#include "ui_layer_candidate.h"
+#include "d3d12_capture_validation.h"
+#include "ui_layer_candidate.h"
 #include <cassert>
 #include <cmath>
 #include <cstdarg>
