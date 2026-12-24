@@ -61,6 +61,9 @@ namespace ngx_capture
 			return;
 		std::lock_guard<std::mutex> lock(mutex_);
 		resources_.erase(ResourceKey{ device, resource.handle });
+		auto pending = pending_frame_draws_.find(device);
+		if (pending != pending_frame_draws_.end())
+			pending->second.erase(resource.handle);
 		for (auto it = views_.begin(); it != views_.end();)
 			if (it->first.device == device && it->second == resource.handle)
 				it = views_.erase(it);
@@ -226,6 +229,7 @@ namespace ngx_capture
 				return;
 			ResourceInfo &info = resource->second;
 			++info.draw_calls;
+			++pending_frame_draws_[device][handle];
 			if (info.seen_in_draw)
 				return;
 			info.seen_in_draw = true;
@@ -247,6 +251,104 @@ namespace ngx_capture
 				record(handle);
 		}
 		record(targets->second.depth_stencil);
+	}
+
+
+	void ResourceTracker::Present(reshade::api::swapchain *swapchain)
+	{
+		if (swapchain == nullptr)
+			return;
+
+		reshade::api::device *device = swapchain->get_device();
+		if (device == nullptr)
+			return;
+
+		// Snapshot this present's draw counts. Draw callbacks for the next frame
+		// may run concurrently and must not be cleared while this snapshot is processed.
+		std::unordered_map<uint64_t, uint64_t> frame_draws;
+		uint64_t frame = 0;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			frame = ++frame_counters_[device];
+			const auto pending = pending_frame_draws_.find(device);
+			if (pending == pending_frame_draws_.end() || pending->second.empty())
+				return;
+			frame_draws.swap(pending->second);
+		}
+
+		const reshade::api::resource back_buffer = swapchain->get_current_back_buffer();
+		if (back_buffer.handle == 0)
+			return;
+		const reshade::api::resource_desc output_desc = device->get_resource_desc(back_buffer);
+		if (output_desc.type == reshade::api::resource_type::buffer ||
+			output_desc.texture.width == 0 || output_desc.texture.height == 0)
+			return;
+
+		const uint32_t output_width = output_desc.texture.width;
+		const uint32_t output_height = output_desc.texture.height;
+
+		std::lock_guard<std::mutex> lock(mutex_);
+		for (const auto &entry : frame_draws)
+		{
+			const auto resource = resources_.find(ResourceKey{ device, entry.first });
+			if (resource == resources_.end())
+				continue;
+
+			ResourceInfo &info = resource->second;
+			info.last_frame_draw_calls = entry.second;
+
+			// The active back buffer is a presentation target, not the pre-UI scene
+			// input sought by generic capture.
+			if (entry.first == back_buffer.handle || !info.is_texture ||
+				(!info.seen_as_render_target && !info.seen_as_depth_stencil) ||
+				info.samples > 1 || info.width == 0 || info.height == 0)
+				continue;
+
+			// Accept dynamic-resolution targets from half to twice the output size.
+			// Aspect ratio keeps unrelated shadow maps and UI surfaces out.
+			if (static_cast<uint64_t>(info.width) * 2 < output_width ||
+				static_cast<uint64_t>(info.height) * 2 < output_height ||
+				static_cast<uint64_t>(info.width) > static_cast<uint64_t>(output_width) * 2 ||
+				static_cast<uint64_t>(info.height) > static_cast<uint64_t>(output_height) * 2)
+				continue;
+
+			const uint64_t aspect_a = static_cast<uint64_t>(info.width) * output_height;
+			const uint64_t aspect_b = static_cast<uint64_t>(info.height) * output_width;
+			const uint64_t aspect_high = std::max(aspect_a, aspect_b);
+			const uint64_t aspect_low = std::min(aspect_a, aspect_b);
+			if (aspect_high == 0 || (aspect_high - aspect_low) * 100 > aspect_high * 5)
+				continue;
+
+			if (info.last_present_frame + 1 == frame)
+				++info.consecutive_present_count;
+			else
+				info.consecutive_present_count = 1;
+			info.last_present_frame = frame;
+
+			if (info.consecutive_present_count < 4)
+				continue;
+
+			if (info.seen_as_render_target && !info.reported_render_target_candidate)
+			{
+				info.reported_render_target_candidate = true;
+				char message[320] = {};
+				snprintf(message, sizeof(message),
+					"Frame Warp: persistent colour-target candidate 0x%llX (%ux%u, format %u, samples %u, %llu draws/present); scene use is not yet verified",
+					static_cast<unsigned long long>(info.handle), info.width, info.height, info.format, info.samples,
+					static_cast<unsigned long long>(info.last_frame_draw_calls));
+				reshade::log::message(reshade::log::level::info, message);
+			}
+			if (info.seen_as_depth_stencil && !info.reported_depth_stencil_candidate)
+			{
+				info.reported_depth_stencil_candidate = true;
+				char message[320] = {};
+				snprintf(message, sizeof(message),
+					"Frame Warp: persistent depth-target candidate 0x%llX (%ux%u, format %u, samples %u, %llu draws/present); scene depth is not yet verified",
+					static_cast<unsigned long long>(info.handle), info.width, info.height, info.format, info.samples,
+					static_cast<unsigned long long>(info.last_frame_draw_calls));
+				reshade::log::message(reshade::log::level::info, message);
+			}
+		}
 	}
 
 	void ResourceTracker::ResetCommandList(reshade::api::command_list *cmd)
@@ -271,6 +373,8 @@ namespace ngx_capture
 		}
 		for (auto it = views_.begin(); it != views_.end();)
 			if (it->first.device == device) it = views_.erase(it); else ++it;
+		pending_frame_draws_.erase(device);
+		frame_counters_.erase(device);
 		for (auto it = command_owners_.begin(); it != command_owners_.end();)
 		{
 			if (it->second == device)
@@ -327,6 +431,11 @@ namespace ngx_capture
 	{
 		GetResourceTracker().RecordDraw(cmd);
 		return false;
+	}
+
+	void OnPresent(reshade::api::swapchain *swapchain)
+	{
+		GetResourceTracker().Present(swapchain);
 	}
 
 	void OnResetCommandList(reshade::api::command_list *cmd)
