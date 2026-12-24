@@ -8,8 +8,8 @@
 #include <wrl/client.h>
 
 namespace {
-// NVIDIA's public sample application id; NGX accepts it for local development.
-constexpr unsigned long long kAppId = 231313132ull;
+// No NVIDIA application ID has been assigned to this private integration; NGX specifies 0 until one is issued.
+constexpr unsigned long long kAppId = 0ull;
 constexpr NVSDK_NGX_Feature kLatewarpFeature = NVSDK_NGX_Feature_Reserved15;  // 15
 
 void setSubrect(NVSDK_NGX_Parameter* p, const char* key, uint32_t w, uint32_t h) {
