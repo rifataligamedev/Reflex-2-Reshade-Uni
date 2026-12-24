@@ -8660,7 +8660,11 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 
 	ID3D12CommandQueue *native_queue = reinterpret_cast<ID3D12CommandQueue *>(queue->get_native());
 	ID3D12Device *native_device = reinterpret_cast<ID3D12Device *>(device->get_native());
-	if (native_queue == nullptr || native_device == nullptr)
+	if (native_queue == nullptr || native_device == nullptr || queue->get_device() != device ||
+		native_queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
+		return;
+	ComPtr<ID3D12Device> queue_device;
+	if (FAILED(native_queue->GetDevice(IID_PPV_ARGS(&queue_device))) || queue_device.Get() != native_device)
 		return;
 
 	if (g_capture_device.Get() != native_device)
@@ -8931,7 +8935,8 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 			}
 		}
 	}
-	capture_scene_pair(queue, swapchain->get_device());
+	if (g_capture_discovery && static_cast<HWND>(swapchain->get_hwnd()) == g_game_window.load())
+		capture_scene_pair(queue, swapchain->get_device());
 	rec_flush();
 	// When the game began to simulate the frame being presented (once a frame).
 	static uint32_t last = 0xFFFFFFFFu;
