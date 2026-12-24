@@ -155,7 +155,7 @@ def convert(folder):
             print("Wrote framewarp-capture-output.png")
     else:
         print("No accepted NGX output in this dump")
-    print(f"{w}x{h}; NGX accepted={bool(meta.get('ngx_accepted', 0))}; predicted camera={bool(meta.get('camera_predicted', 0))}")
+    print(f"{w}x{h}; NGX accepted={bool(meta.get('ngx_accepted', 0))}; predicted camera={bool(meta.get('camera_predicted', 0))}; scene fallback HUD-unverified={bool(meta.get('scene_fallback_unverified', 0))}")
 
 
 def main():
