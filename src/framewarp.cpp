@@ -9442,19 +9442,27 @@ static void flush_capture_dump()
 		return;
 	const bool colour_ok = write_capture_readback(g_capture_dump_colour, L"framewarp-capture-colour.raw");
 	const bool depth_ok = write_capture_readback(g_capture_dump_depth, L"framewarp-capture-depth.raw");
-	const bool output_ok = !g_capture_dump_include_output ||
+	const bool output_written = g_capture_dump_include_output &&
 		write_capture_readback(g_capture_dump_output, L"framewarp-capture-output.raw");
-	char metadata[1024] = {};
+	const bool output_ok = !g_capture_dump_include_output || output_written;
+	if (!colour_ok) DeleteFileW(beside(L"framewarp-capture-colour.raw").c_str());
+	if (!depth_ok) DeleteFileW(beside(L"framewarp-capture-depth.raw").c_str());
+	if (!output_written) DeleteFileW(beside(L"framewarp-capture-output.raw").c_str());
+
+	char metadata[1200] = {};
 	const int length = _snprintf_s(metadata, sizeof(metadata), _TRUNCATE,
 		"width=%llu\nheight=%u\ncolour_format=%u\ncolour_row_bytes=%llu\ndepth_format=%u\ndepth_row_bytes=%llu\n"
-		"ngx_output_included=%u\nngx_accepted=%u\ndepth_inverted=%u\ncamera_predicted=%u\n"
-		"capture_time_ms=%llu\ncolour_written=%u\ndepth_written=%u\noutput_written=%u\n",
+		"output_format=%u\noutput_row_bytes=%llu\nngx_output_included=%u\nngx_accepted=%u\n"
+		"depth_inverted=%u\ncamera_predicted=%u\ncapture_time_ms=%llu\n"
+		"colour_written=%u\ndepth_written=%u\noutput_written=%u\n",
 		static_cast<unsigned long long>(g_capture_dump_colour.width), g_capture_dump_colour.height,
 		static_cast<unsigned>(g_capture_dump_colour.format), static_cast<unsigned long long>(g_capture_dump_colour.row_bytes),
 		static_cast<unsigned>(g_capture_dump_depth.format), static_cast<unsigned long long>(g_capture_dump_depth.row_bytes),
+		g_capture_dump_include_output ? static_cast<unsigned>(g_capture_dump_output.format) : 0u,
+		g_capture_dump_include_output ? static_cast<unsigned long long>(g_capture_dump_output.row_bytes) : 0ull,
 		g_capture_dump_include_output ? 1u : 0u, g_capture_dump_ngx_accepted ? 1u : 0u,
 		g_capture_dump_depth_inverted ? 1u : 0u, g_capture_dump_predicted ? 1u : 0u,
-		static_cast<unsigned long long>(g_capture_dump_at_ms), colour_ok ? 1u : 0u, depth_ok ? 1u : 0u, output_ok ? 1u : 0u);
+		static_cast<unsigned long long>(g_capture_dump_at_ms), colour_ok ? 1u : 0u, depth_ok ? 1u : 0u, output_written ? 1u : 0u);
 	bool metadata_ok = false;
 	if (length > 0)
 	{
@@ -9470,7 +9478,7 @@ static void flush_capture_dump()
 	}
 	logf("Frame Warp: one-shot capture dump %s (colour=%u depth=%u output=%u metadata=%u)",
 		colour_ok && depth_ok && output_ok && metadata_ok ? "written" : "incomplete",
-		colour_ok ? 1u : 0u, depth_ok ? 1u : 0u, output_ok ? 1u : 0u, metadata_ok ? 1u : 0u);
+		colour_ok ? 1u : 0u, depth_ok ? 1u : 0u, output_written ? 1u : 0u, metadata_ok ? 1u : 0u);
 	g_capture_dump_pending = false;
 }
 
