@@ -8083,6 +8083,25 @@ static bool g_capture_ngx_probe_done = false;
 static uint64_t g_capture_sent = 0;
 static uint64_t g_capture_signature = 0;
 static bool g_capture_failed = false;
+struct CaptureReadback
+{
+	ComPtr<ID3D12Resource> buffer;
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+	UINT rows = 0;
+	UINT64 row_bytes = 0;
+	UINT64 total_bytes = 0;
+	UINT64 width = 0;
+	UINT height = 0;
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+};
+static CaptureReadback g_capture_dump_colour, g_capture_dump_depth, g_capture_dump_output;
+static bool g_capture_dump_pending = false;
+static bool g_capture_dump_done = false;
+static bool g_capture_dump_include_output = false;
+static bool g_capture_dump_depth_inverted = false;
+static bool g_capture_dump_predicted = false;
+static bool g_capture_dump_ngx_accepted = false;
+static uint64_t g_capture_dump_at_ms = 0;
 static std::unordered_set<uint64_t> g_camera_target_correlations;
 static std::unordered_set<uint64_t> g_camera_pair_correlations;
 static std::unordered_set<uint64_t> g_scene_pair_correlations;
@@ -8508,6 +8527,12 @@ static void on_destroy_camera_device(reshade::api::device *device)
 	if (g_capture_device.Get() == reinterpret_cast<ID3D12Device *>(device->get_native()))
 	{
 		g_capture_colour.Reset();
+		g_capture_dump_colour.buffer.Reset();
+		g_capture_dump_depth.buffer.Reset();
+		g_capture_dump_output.buffer.Reset();
+		g_capture_dump_pending = false;
+		g_capture_dump_done = false;
+		g_capture_dump_include_output = false;
 		g_capture_hudless_valid.store(false, std::memory_order_release);
 		g_capture_hudless_claimed.store(false, std::memory_order_release);
 		g_capture_hudless_list.store(0, std::memory_order_release);
@@ -9313,6 +9338,143 @@ static void capture_trace(const char *event, const char *detail)
 	row("CAPTURE,%s,%s", event, detail);
 }
 
+// Optional one-shot asynchronous readback. GPU copies are queued with the
+// capture fence; CPU mapping and file output happen only after that fence completes.
+static bool ensure_capture_readback(ID3D12Device *device, ID3D12Resource *source, CaptureReadback &slot)
+{
+	if (device == nullptr || source == nullptr) return false;
+	const D3D12_RESOURCE_DESC desc = source->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 ||
+		desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.Format == DXGI_FORMAT_UNKNOWN)
+		return false;
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+	UINT rows = 0;
+	UINT64 row_bytes = 0, total_bytes = 0;
+	device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, &rows, &row_bytes, &total_bytes);
+	if (total_bytes == 0 || total_bytes == UINT64_MAX || rows == 0 || row_bytes == 0 || row_bytes > MAXDWORD ||
+		total_bytes > static_cast<UINT64>(SIZE_MAX))
+		return false;
+	if (slot.buffer == nullptr || slot.total_bytes < total_bytes || slot.width != desc.Width ||
+		slot.height != desc.Height || slot.format != desc.Format)
+	{
+		D3D12_HEAP_PROPERTIES heap = {};
+		heap.Type = D3D12_HEAP_TYPE_READBACK;
+		D3D12_RESOURCE_DESC buffer_desc = {};
+		buffer_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		buffer_desc.Width = total_bytes;
+		buffer_desc.Height = 1;
+		buffer_desc.DepthOrArraySize = 1;
+		buffer_desc.MipLevels = 1;
+		buffer_desc.SampleDesc.Count = 1;
+		buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		ComPtr<ID3D12Resource> buffer;
+		if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer))))
+			return false;
+		slot.buffer = std::move(buffer);
+	}
+	slot.footprint = footprint;
+	slot.rows = rows;
+	slot.row_bytes = row_bytes;
+	slot.total_bytes = total_bytes;
+	slot.width = desc.Width;
+	slot.height = desc.Height;
+	slot.format = desc.Format;
+	return true;
+}
+
+static bool record_capture_readback(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	ID3D12Resource *source, CaptureReadback &slot)
+{
+	if (list == nullptr || source == nullptr || !ensure_capture_readback(device, source, slot))
+		return false;
+	D3D12_RESOURCE_BARRIER to_copy = transition(source, REST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	list->ResourceBarrier(1, &to_copy);
+	D3D12_TEXTURE_COPY_LOCATION destination = {};
+	destination.pResource = slot.buffer.Get();
+	destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	destination.PlacedFootprint = slot.footprint;
+	D3D12_TEXTURE_COPY_LOCATION origin = {};
+	origin.pResource = source;
+	origin.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	origin.SubresourceIndex = 0;
+	list->CopyTextureRegion(&destination, 0, 0, 0, &origin, nullptr);
+	D3D12_RESOURCE_BARRIER restore = transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, REST);
+	list->ResourceBarrier(1, &restore);
+	return true;
+}
+
+static bool write_capture_readback(const CaptureReadback &slot, const wchar_t *filename)
+{
+	if (slot.buffer == nullptr || slot.total_bytes == 0 || slot.row_bytes > MAXDWORD)
+		return false;
+	void *mapped = nullptr;
+	const D3D12_RANGE read_range = { 0, static_cast<SIZE_T>(slot.total_bytes) };
+	if (FAILED(slot.buffer->Map(0, &read_range, &mapped)))
+		return false;
+	const std::wstring path = beside(filename);
+	HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+		FILE_ATTRIBUTE_NORMAL, nullptr);
+	bool ok = file != INVALID_HANDLE_VALUE;
+	for (UINT row = 0; ok && row < slot.rows; ++row)
+	{
+		const UINT64 offset = slot.footprint.Offset + static_cast<UINT64>(row) * slot.footprint.Footprint.RowPitch;
+		if (offset > slot.total_bytes || slot.row_bytes > slot.total_bytes - offset)
+		{
+			ok = false;
+			break;
+		}
+		DWORD written = 0;
+		if (!WriteFile(file, static_cast<const uint8_t *>(mapped) + offset,
+			static_cast<DWORD>(slot.row_bytes), &written, nullptr) || written != slot.row_bytes)
+			ok = false;
+	}
+	if (file != INVALID_HANDLE_VALUE)
+		CloseHandle(file);
+	const D3D12_RANGE written_range = { 0, 0 };
+	slot.buffer->Unmap(0, &written_range);
+	return ok;
+}
+
+static void flush_capture_dump()
+{
+	if (!g_capture_dump_pending)
+		return;
+	const bool colour_ok = write_capture_readback(g_capture_dump_colour, L"framewarp-capture-colour.raw");
+	const bool depth_ok = write_capture_readback(g_capture_dump_depth, L"framewarp-capture-depth.raw");
+	const bool output_ok = !g_capture_dump_include_output ||
+		write_capture_readback(g_capture_dump_output, L"framewarp-capture-output.raw");
+	char metadata[1024] = {};
+	const int length = _snprintf_s(metadata, sizeof(metadata), _TRUNCATE,
+		"width=%llu\nheight=%u\ncolour_format=%u\ncolour_row_bytes=%llu\ndepth_format=%u\ndepth_row_bytes=%llu\n"
+		"ngx_output_included=%u\nngx_accepted=%u\ndepth_inverted=%u\ncamera_predicted=%u\n"
+		"capture_time_ms=%llu\ncolour_written=%u\ndepth_written=%u\noutput_written=%u\n",
+		static_cast<unsigned long long>(g_capture_dump_colour.width), g_capture_dump_colour.height,
+		static_cast<unsigned>(g_capture_dump_colour.format), static_cast<unsigned long long>(g_capture_dump_colour.row_bytes),
+		static_cast<unsigned>(g_capture_dump_depth.format), static_cast<unsigned long long>(g_capture_dump_depth.row_bytes),
+		g_capture_dump_include_output ? 1u : 0u, g_capture_dump_ngx_accepted ? 1u : 0u,
+		g_capture_dump_depth_inverted ? 1u : 0u, g_capture_dump_predicted ? 1u : 0u,
+		static_cast<unsigned long long>(g_capture_dump_at_ms), colour_ok ? 1u : 0u, depth_ok ? 1u : 0u, output_ok ? 1u : 0u);
+	bool metadata_ok = false;
+	if (length > 0)
+	{
+		const std::wstring path = beside(L"framewarp-capture.txt");
+		HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+			FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (file != INVALID_HANDLE_VALUE)
+		{
+			DWORD written = 0;
+			metadata_ok = WriteFile(file, metadata, static_cast<DWORD>(length), &written, nullptr) && written == length;
+			CloseHandle(file);
+		}
+	}
+	logf("Frame Warp: one-shot capture dump %s (colour=%u depth=%u output=%u metadata=%u)",
+		colour_ok && depth_ok && output_ok && metadata_ok ? "written" : "incomplete",
+		colour_ok ? 1u : 0u, depth_ok ? 1u : 0u, output_ok ? 1u : 0u, metadata_ok ? 1u : 0u);
+	g_capture_dump_pending = false;
+}
+
+
 // Capture the selected pair on the game's own direct queue. Copies stay on
 // the GPU, source states are restored, and a fence prevents allocator or
 // destination reuse while the previous capture is still running.
@@ -9325,12 +9487,12 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 {
 	if (device == nullptr || list == nullptr || colour == nullptr || depth == nullptr ||
 		!camera.has_view || !camera.has_projection)
-		return;
+		return false;
 	const D3D12_RESOURCE_DESC colour_desc = colour->GetDesc();
 	const D3D12_RESOURCE_DESC depth_desc = depth->GetDesc();
 	if (colour_desc.Width > UINT32_MAX || colour_desc.Height > UINT32_MAX ||
 		colour_desc.Format == DXGI_FORMAT_UNKNOWN)
-		return;
+		return false;
 
 	D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {};
 	support.Format = colour_desc.Format;
@@ -9339,7 +9501,7 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 	{
 		logf("Frame Warp: NGX capture probe skipped; captured colour format %u cannot be used as a typed UAV",
 			static_cast<unsigned>(colour_desc.Format));
-		return;
+		return false;
 	}
 
 	const D3D12_RESOURCE_DESC old_output_desc = g_capture_output != nullptr ? g_capture_output->GetDesc() : D3D12_RESOURCE_DESC{};
@@ -9349,9 +9511,10 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 	if (!g_capture_output)
 	{
 		logf("Frame Warp: NGX capture probe skipped; could not create its off-screen output texture");
-		return;
+		return false;
 	}
 
+	bool evaluated = false;
 	{
 		std::lock_guard<std::mutex> lock(g_ngx_lock);
 		if (!g_warp.tried())
@@ -9359,7 +9522,7 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 		if (!g_warp.ready())
 		{
 			logf("Frame Warp: NGX capture probe unavailable (%s)", g_warp.status().c_str());
-			return;
+			return false;
 		}
 
 		D3D12_RESOURCE_BARRIER to_output = transition(g_capture_output.Get(), REST,
@@ -9414,7 +9577,7 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 				camera.projection, camera.view, camera.projection);
 			probe.matrixBuffer = g_capture_matrix_buffer.Get();
 		}
-		const bool evaluated = g_warp.evaluate(list, probe);
+		evaluated = g_warp.evaluate(list, probe);
 		capture_trace("NGX_EVALUATE", evaluated ? "accepted off-screen evaluation" : g_warp.status().c_str());
 
 		D3D12_RESOURCE_BARRIER from_output = transition(g_capture_output.Get(),
@@ -9431,6 +9594,7 @@ static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommand
 		else if (!g_capture_ngx_probe_done)
 			logf("Frame Warp: NGX capture evaluation failed (%s)", g_warp.status().c_str());
 	}
+	return evaluated;
 }
 
 static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api::device *device)
@@ -9444,6 +9608,11 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		capture_trace("REJECT", "capture-pipeline-busy");
 		return; // Skip this frame rather than blocking the game's present thread.
 	}
+	const bool dump_marker = GetFileAttributesW(beside(L"framewarp-capture-dump.on").c_str()) != INVALID_FILE_ATTRIBUTES;
+	if (!dump_marker) g_capture_dump_done = false;
+	if (g_capture_dump_pending && g_capture_fence != nullptr &&
+		g_capture_fence->GetCompletedValue() >= g_capture_sent)
+		flush_capture_dump();
 
 	SceneTargetPairCandidate pair = {};
 	CameraTargetMatrixPair camera = {};
@@ -9629,6 +9798,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	// Never stall the game's present thread waiting for our previous copy.
 	if (g_capture_fence->GetCompletedValue() < g_capture_sent)
 		return;
+	const bool dump_this_frame = dump_marker && !g_capture_dump_done;
 
 	ID3D12Resource *colour_source = pair.colour_resource.Get();
 	ID3D12Resource *depth_source = pair.depth_resource.Get();
@@ -9704,8 +9874,16 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		g_capture_failed = true;
 		return;
 	}
-	capture_ngx_camera_probe(native_device, g_capture_list.Get(), g_capture_colour.Get(),
+	const bool ngx_accepted = capture_ngx_camera_probe(native_device, g_capture_list.Get(), g_capture_colour.Get(),
 		g_capture_depth.Get(), pair.width, pair.height, camera, target_view, depth_inverted);
+	bool dump_colour_recorded = false, dump_depth_recorded = false, dump_output_recorded = false;
+	if (dump_this_frame)
+	{
+		dump_colour_recorded = record_capture_readback(native_device, g_capture_list.Get(), g_capture_colour.Get(), g_capture_dump_colour);
+		dump_depth_recorded = record_capture_readback(native_device, g_capture_list.Get(), g_capture_depth.Get(), g_capture_dump_depth);
+		if (ngx_accepted && g_capture_output != nullptr)
+			dump_output_recorded = record_capture_readback(native_device, g_capture_list.Get(), g_capture_output.Get(), g_capture_dump_output);
+	}
 	if (FAILED(g_capture_list->Close()))
 	{
 		g_capture_failed = true;
@@ -9720,6 +9898,16 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		return;
 	}
 	g_capture_sent = signal;
+	if (dump_this_frame && dump_colour_recorded && dump_depth_recorded)
+	{
+		g_capture_dump_pending = true;
+		g_capture_dump_done = true;
+		g_capture_dump_include_output = dump_output_recorded;
+		g_capture_dump_depth_inverted = depth_inverted;
+		g_capture_dump_predicted = target_view != camera.view;
+		g_capture_dump_ngx_accepted = ngx_accepted;
+		g_capture_dump_at_ms = GetTickCount64();
+	}
 	char accepted[192] = {};
 	_snprintf_s(accepted, sizeof(accepted), _TRUNCATE,
 		"%ux%u colour=%u depth=%u predicted=%u depthInverted=%u outputPresented=0 fence=%llu",
