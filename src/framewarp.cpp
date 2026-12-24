@@ -9337,6 +9337,16 @@ static bool capture_hud_draw_indirect(reshade::api::command_list *list, reshade:
 {
 	return capture_hud_observe_draw(list);
 }
+static void capture_hud_destroy_target(reshade::api::device *, reshade::api::resource resource)
+{
+	if (resource.handle == 0) return;
+	std::lock_guard<std::mutex> lock(g_capture_hud_lock);
+	g_capture_target_queues.erase(resource.handle);
+	for (auto &entry : g_capture_hud_lists)
+		if (entry.second.target == resource.handle)
+			entry.second.target = 0;
+}
+
 static void capture_hud_execute(reshade::api::command_queue *queue, reshade::api::command_list *list)
 {
 	if (queue == nullptr || list == nullptr) return;
@@ -10843,6 +10853,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 		reshade::register_event<reshade::addon_event::init_pipeline>(capture_hud_pipeline);
 		reshade::register_event<reshade::addon_event::bind_pipeline>(capture_hud_bind);
 		reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(capture_hud_targets);
+		reshade::register_event<reshade::addon_event::destroy_resource>(capture_hud_destroy_target);
 		reshade::register_event<reshade::addon_event::begin_render_pass>(capture_hud_begin_pass);
 		reshade::register_event<reshade::addon_event::end_render_pass>(capture_hud_end_pass);
 		reshade::register_event<reshade::addon_event::draw>(capture_hud_draw);
