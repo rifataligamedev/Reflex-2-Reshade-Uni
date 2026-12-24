@@ -22,6 +22,12 @@ class CaptureDumpInspectorTests(unittest.TestCase):
         self.assertGreater(normal[0], normal[1])
         self.assertLess(inverted[0], inverted[1])
 
+    def test_additional_hdr_formats_and_unknown_format(self):
+        rgba32 = struct.pack("<4f", 1.0, 0.5, 0.25, 1.0)
+        unorm16 = struct.pack("<4H", 65535, 32768, 0, 65535)
+        self.assertEqual(len(INSPECTOR.colour_rgb(rgba32, 1, 1, INSPECTOR.R32G32B32A32_FLOAT)), 3)
+        self.assertEqual(len(INSPECTOR.colour_rgb(unorm16, 1, 1, INSPECTOR.R16G16B16A16_UNORM)), 3)
+
     def test_full_dump_conversion(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = pathlib.Path(temp)
