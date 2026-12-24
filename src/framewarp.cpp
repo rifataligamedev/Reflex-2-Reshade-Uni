@@ -8499,6 +8499,8 @@ static void on_destroy_camera_device(reshade::api::device *device)
 		g_capture_hudless_queue.store(0, std::memory_order_release);
 		g_capture_hudless_source.store(0, std::memory_order_release);
 		g_capture_hudless_at_ms.store(0, std::memory_order_release);
+		g_capture_hudless_list.store(0, std::memory_order_release);
+		g_capture_hudless_queue.store(0, std::memory_order_release);
 		g_capture_depth.Reset();
 		g_capture_output.Reset();
 		if (g_capture_matrix_buffer != nullptr)
@@ -9270,10 +9272,9 @@ static void capture_hud_execute(reshade::api::command_queue *queue, reshade::api
 // Capture the selected pair on the game's own direct queue. Copies stay on
 // the GPU, source states are restored, and a fence prevents allocator or
 // destination reuse while the previous capture is still running.
-// One off-screen camera-aligned probe verifies that captured D3D12 colour/depth
-// and the target-matched camera matrices can be passed to NGX. Rendered and target
-// cameras are identical until mouse-to-angle calibration is validated; output is
-// never presented.
+// Repeated off-screen NGX evaluations consume each accepted pre-HUD capture.
+// Rendered and target cameras remain identical until a trustworthy target camera
+// is available; the output is still never presented.
 static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	ID3D12Resource *colour, ID3D12Resource *depth, uint32_t width, uint32_t height,
 	const CameraTargetMatrixPair &camera)
@@ -9457,6 +9458,8 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		g_capture_hudless_valid.store(false, std::memory_order_release);
 		g_capture_hudless_source.store(0, std::memory_order_release);
 		g_capture_hudless_at_ms.store(0, std::memory_order_release);
+		g_capture_hudless_list.store(0, std::memory_order_release);
+		g_capture_hudless_queue.store(0, std::memory_order_release);
 		g_capture_depth.Reset();
 		g_capture_output.Reset();
 		g_capture_ngx_probe_done = false;
