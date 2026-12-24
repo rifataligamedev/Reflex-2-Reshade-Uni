@@ -10494,9 +10494,10 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 		reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(capture_hud_draw_indirect);
 		reshade::register_event<reshade::addon_event::reset_command_list>(capture_hud_reset);
 		reshade::register_event<reshade::addon_event::destroy_command_list>(capture_hud_reset);
-		// The finish event runs after successful queue submission, so the stored queue
-	// is known to own the already-recorded pre-HUD copy.
-	reshade::register_event<reshade::addon_event::finish_execute_command_list>(capture_hud_execute);
+		// ReShade 6.8 exposes the pre-submit event here. It records the queue
+		// identity; the present callback consumes it after the game's frame
+		// commands have been submitted to that queue.
+		reshade::register_event<reshade::addon_event::execute_command_list>(capture_hud_execute);
 		// D3D12/Vulkan barrier events reveal when a scene-sized target becomes
 		// shader-readable after rendering. D3D11 does not expose this signal.
 		reshade::register_event<reshade::addon_event::barrier>(ngx_capture::OnBarrier);
