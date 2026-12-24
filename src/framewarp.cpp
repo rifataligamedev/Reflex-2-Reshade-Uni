@@ -8526,6 +8526,13 @@ static void on_destroy_camera_device(reshade::api::device *device)
 	std::lock_guard<std::mutex> capture_lock(g_capture_pipeline_lock);
 	if (g_capture_device.Get() == reinterpret_cast<ID3D12Device *>(device->get_native()))
 	{
+		if (g_capture_dump_pending)
+		{
+			if (g_capture_fence != nullptr && g_capture_fence->GetCompletedValue() >= g_capture_sent)
+				flush_capture_dump();
+			else
+				logf("Frame Warp: pending capture dump discarded at device teardown because its GPU fence had not completed");
+		}
 		g_capture_colour.Reset();
 		g_capture_dump_colour.buffer.Reset();
 		g_capture_dump_depth.buffer.Reset();
