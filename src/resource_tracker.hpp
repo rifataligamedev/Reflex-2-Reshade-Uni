@@ -10,6 +10,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace ngx_capture
@@ -59,6 +60,13 @@ namespace ngx_capture
 		uint32_t binding = 0;
 		uint32_t array_offset = 0;
 		uint64_t resource_handle = 0;
+	};
+
+	struct TargetBufferObservation
+	{
+		uint64_t target_handle = 0;
+		bool depth_stencil = false;
+		std::vector<std::pair<uint64_t, uint64_t>> buffers;
 	};
 
 	struct CommandShaderResourceBinding
@@ -152,6 +160,9 @@ namespace ngx_capture
 		std::unordered_map<reshade::api::device *, std::unordered_set<uint64_t>> pending_frame_shader_reads_;
 		std::unordered_map<reshade::api::device *, uint64_t> frame_counters_;
 	};
+
+	void OnSceneTargetBufferBindings(reshade::api::device *device,
+	                                 const std::vector<TargetBufferObservation> &observations);
 
 	ResourceTracker &GetResourceTracker();
 
