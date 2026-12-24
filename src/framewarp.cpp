@@ -8056,6 +8056,9 @@ static std::unordered_map<CameraBufferKey, CameraMouseCalibration, CameraBufferK
 static std::unordered_map<CameraBufferKey, SceneTargetPairCandidate, CameraBufferKeyHash> g_scene_target_pairs;
 // A single non-blocking capture slot. If the GPU has not finished its previous
 // copy, this present is skipped rather than waiting or reusing live resources.
+// Serializes the HUD-copy callback, present-time NGX evaluation and device teardown.
+// These paths share D3D12 resources and may run on different game threads.
+static std::mutex g_capture_pipeline_lock;
 static ComPtr<ID3D12Device> g_capture_device;
 static ComPtr<ID3D12CommandAllocator> g_capture_allocator;
 static ComPtr<ID3D12GraphicsCommandList> g_capture_list;
@@ -8500,6 +8503,7 @@ static void on_destroy_camera_device(reshade::api::device *device)
 {
 	if (device == nullptr)
 		return;
+	std::lock_guard<std::mutex> capture_lock(g_capture_pipeline_lock);
 	if (g_capture_device.Get() == reinterpret_cast<ID3D12Device *>(device->get_native()))
 	{
 		g_capture_colour.Reset();
@@ -9162,6 +9166,7 @@ static bool capture_hudless_colour(reshade::api::command_list *list, uint64_t ta
 {
 	if (list == nullptr || target == 0 || list->get_device()->get_api() != reshade::api::device_api::d3d12)
 		return false;
+	std::lock_guard<std::mutex> capture_lock(g_capture_pipeline_lock);
 	ID3D12Device *device = reinterpret_cast<ID3D12Device *>(list->get_device()->get_native());
 	ID3D12GraphicsCommandList *native_list = reinterpret_cast<ID3D12GraphicsCommandList *>(list->get_native());
 	if (device == nullptr || native_list == nullptr || native_list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
@@ -9430,6 +9435,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	if (!g_capture_discovery || queue == nullptr || device == nullptr ||
 		device->get_api() != reshade::api::device_api::d3d12)
 		return;
+	std::lock_guard<std::mutex> capture_lock(g_capture_pipeline_lock);
 
 	SceneTargetPairCandidate pair = {};
 	CameraTargetMatrixPair camera = {};
