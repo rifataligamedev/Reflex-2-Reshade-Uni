@@ -1,4 +1,5 @@
 #include "latewarp.h"
+#include "hud_capture_pattern.h"
 #include <cassert>
 #include <cmath>
 #include <cstdarg>
@@ -89,6 +90,30 @@ static void assert_image_projection_consistency(const float *target_view, const 
 	}
 }
 
+static void test_hud_capture_pattern()
+{
+    using hud_capture_pattern::Action;
+    hud_capture_pattern::State state{};
+    assert(hud_capture_pattern::observe(state, true, false, 11) == Action::None);
+    assert(state.step == 1 && state.scene_pipeline == 11);
+    assert(hud_capture_pattern::observe(state, false, true, 22) == Action::CaptureBeforeHud);
+    assert(state.step == 2);
+    // A different later overwrite does not invalidate the scene/HUD separation.
+    assert(hud_capture_pattern::observe(state, true, false, 33) == Action::None);
+    assert(state.step == 2);
+    // The same pipeline that produced the scene can be a later post-process pass:
+    // in that case the earlier copy is no longer a trustworthy HUD-less image.
+    assert(hud_capture_pattern::observe(state, true, false, 11) == Action::InvalidateCapture);
+    assert(state.step == 3);
+    assert(hud_capture_pattern::observe(state, false, true, 44) == Action::None);
+    assert(state.step == 3);
+
+    state = {};
+    assert(hud_capture_pattern::observe(state, true, false, 55) == Action::None);
+    assert(hud_capture_pattern::observe(state, false, true, 66) == Action::CaptureBeforeHud);
+    assert(hud_capture_pattern::observe(state, false, true, 77) == Action::None);
+}
+
 int main()
 {
 	float identity_matrix[16] = {};
@@ -143,6 +168,6 @@ int main()
 	make_perspective(rendered_projection, 1.1f, 1.55f, 0.1f, 100.0f);
 	assert_image_projection_consistency(target_view, target_projection, rendered_view, rendered_projection);
 
-	puts("PASS NGX camera matrices: identity, translation, inverse, and synthetic clip/image reprojection");
+	puts("PASS HUD capture pattern and NGX camera matrices: identity, translation, inverse, and synthetic clip/image reprojection");
 	return 0;
 }
