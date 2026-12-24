@@ -8075,6 +8075,8 @@ static std::atomic<uint64_t> g_capture_hudless_queue{0};
 struct CaptureHudListState { uint64_t pipeline = 0, target = 0; bool in_render_pass = false; hud_capture_pattern::State pattern{}; };
 static std::mutex g_capture_hud_lock;
 static std::unordered_map<void *, CaptureHudListState> g_capture_hud_lists;
+struct CaptureTargetQueue { uint64_t queue = 0, at_ms = 0; };
+static std::unordered_map<uint64_t, CaptureTargetQueue> g_capture_target_queues;
 static ComPtr<ID3D12Resource> g_capture_output;
 // Persistent upload buffer for NGX's GPU-read Latewarp.MatrixBuffer path.
 static ComPtr<ID3D12Resource> g_capture_matrix_buffer;
@@ -9327,9 +9329,27 @@ static bool capture_hud_draw_indirect(reshade::api::command_list *list, reshade:
 static void capture_hud_execute(reshade::api::command_queue *queue, reshade::api::command_list *list)
 {
 	if (queue == nullptr || list == nullptr) return;
-	if (g_capture_hudless_list.load(std::memory_order_acquire) ==
-		reinterpret_cast<uint64_t>(list->get_native()))
-		g_capture_hudless_queue.store(reinterpret_cast<uint64_t>(queue->get_native()), std::memory_order_release);
+	const uint64_t list_handle = reinterpret_cast<uint64_t>(list->get_native());
+	const uint64_t queue_handle = reinterpret_cast<uint64_t>(queue->get_native());
+	if (g_capture_hudless_list.load(std::memory_order_acquire) == list_handle)
+		g_capture_hudless_queue.store(queue_handle, std::memory_order_release);
+
+	std::lock_guard<std::mutex> lock(g_capture_hud_lock);
+	const auto found = g_capture_hud_lists.find(reinterpret_cast<void *>(list_handle));
+	if (found == g_capture_hud_lists.end() || found->second.target == 0)
+		return;
+	const uint64_t now = GetTickCount64();
+	if (g_capture_target_queues.size() >= 512)
+	{
+		for (auto it = g_capture_target_queues.begin(); it != g_capture_target_queues.end();)
+			if (now >= it->second.at_ms && now - it->second.at_ms > 1000)
+				it = g_capture_target_queues.erase(it);
+			else
+				++it;
+		if (g_capture_target_queues.size() >= 512)
+			g_capture_target_queues.erase(g_capture_target_queues.begin());
+	}
+	g_capture_target_queues[found->second.target] = CaptureTargetQueue{ queue_handle, now };
 }
 
 // Emit rate-limited capture diagnostics into framewarp-trace.csv when tracing is enabled.
@@ -9802,12 +9822,23 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		capture_trace("REJECT", "scene-target-resolution-does-not-match-present-backbuffer");
 		return;
 	}
+	bool scene_queue_matches = false;
+	if (!hudless_ready && scene_fallback_marker && pair.colour_handle != backbuffer_handle.handle)
+	{
+		std::lock_guard<std::mutex> lock(g_capture_hud_lock);
+		const auto found = g_capture_target_queues.find(pair.colour_handle);
+		scene_queue_matches = found != g_capture_target_queues.end() &&
+			found->second.queue == reinterpret_cast<uint64_t>(queue->get_native()) &&
+			now >= found->second.at_ms && now - found->second.at_ms <= 250;
+	}
 	const bool scene_fallback = !hudless_ready && scene_fallback_marker &&
-		pair.colour_handle != backbuffer_handle.handle;
+		pair.colour_handle != backbuffer_handle.handle && scene_queue_matches;
 	D3D12_RESOURCE_STATES colour_state = REST;
 	if (!hudless_ready && !scene_fallback)
 	{
-		capture_trace("REJECT", "hudless-copy-missing-stale-or-wrong-queue");
+		capture_trace("REJECT", scene_fallback_marker && pair.colour_handle != backbuffer_handle.handle ?
+			"scene-fallback-target-not-recently-submitted-on-present-queue" :
+			"hudless-copy-missing-stale-or-wrong-queue");
 		return;
 	}
 	if (scene_fallback)
