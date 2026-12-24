@@ -8080,7 +8080,6 @@ static ComPtr<ID3D12Resource> g_capture_output;
 static ComPtr<ID3D12Resource> g_capture_matrix_buffer;
 static float *g_capture_matrix_map = nullptr;
 static bool g_capture_ngx_probe_done = false;
-		g_capture_ngx_probe_last_attempt_ms = 0;
 static uint64_t g_capture_ngx_probe_last_attempt_ms = 0;
 static uint64_t g_capture_sent = 0;
 static uint64_t g_capture_signature = 0;
@@ -8558,6 +8557,7 @@ static void on_destroy_camera_device(reshade::api::device *device)
 		g_capture_matrix_buffer.Reset();
 		g_capture_matrix_map = nullptr;
 		g_capture_ngx_probe_done = false;
+		g_capture_ngx_probe_last_attempt_ms = 0;
 		g_capture_list.Reset();
 		g_capture_allocator.Reset();
 		g_capture_fence.Reset();
@@ -9246,6 +9246,7 @@ static bool capture_hudless_colour(reshade::api::command_list *list, uint64_t ta
 		if (!g_capture_colour) return false;
 		g_capture_output.Reset();
 		g_capture_ngx_probe_done = false;
+		g_capture_ngx_probe_last_attempt_ms = 0;
 	}
 	bool expected_unclaimed = false;
 	if (!g_capture_hudless_claimed.compare_exchange_strong(expected_unclaimed, true, std::memory_order_acq_rel)) return false;
@@ -9837,6 +9838,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		g_capture_depth.Reset();
 		g_capture_output.Reset();
 		g_capture_ngx_probe_done = false;
+		g_capture_ngx_probe_last_attempt_ms = 0;
 		g_capture_list.Reset();
 		g_capture_allocator.Reset();
 		g_capture_fence.Reset();
@@ -9944,6 +9946,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		g_capture_depth = make_capture_texture(native_device, depth_format, depth_desc.Width, depth_desc.Height);
 		g_capture_output.Reset();
 		g_capture_ngx_probe_done = false;
+		g_capture_ngx_probe_last_attempt_ms = 0;
 		if (!g_capture_depth)
 		{
 			capture_trace("REJECT", "depth-capture-texture-allocation-failed");
