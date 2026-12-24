@@ -7958,6 +7958,8 @@ struct CameraTargetMatrixPair
 	uint64_t projection_buffer = 0;
 	uint64_t view_offset = 0;
 	uint64_t projection_offset = 0;
+	uint64_t view_updated_at_ms = 0;
+	uint64_t projection_updated_at_ms = 0;
 	uint64_t observed_at_ms = 0;
 };
 struct SceneTargetPairCandidate
@@ -8283,26 +8285,28 @@ namespace ngx_capture
 						if (candidate == g_camera_matrix_candidates.end())
 							continue;
 						const CameraMatrixCandidate &matrix = candidate->second;
-						if (!pair.has_view && matrix.has_view && now >= matrix.view_updated_at_ms &&
-							now - matrix.view_updated_at_ms <= 2000)
+						if (matrix.has_view && now >= matrix.view_updated_at_ms &&
+							now - matrix.view_updated_at_ms <= 2000 &&
+							(!pair.has_view || matrix.view_updated_at_ms > pair.view_updated_at_ms))
 						{
 							memcpy(pair.view, matrix.view, sizeof(pair.view));
 							pair.has_view = true;
 							pair.view_transposed = matrix.view_transposed;
 							pair.view_buffer = buffer.first;
 							pair.view_offset = matrix.view_offset;
+							pair.view_updated_at_ms = matrix.view_updated_at_ms;
 						}
-						if (!pair.has_projection && matrix.has_projection && now >= matrix.projection_updated_at_ms &&
-							now - matrix.projection_updated_at_ms <= 10000)
+						if (matrix.has_projection && now >= matrix.projection_updated_at_ms &&
+							now - matrix.projection_updated_at_ms <= 10000 &&
+							(!pair.has_projection || matrix.projection_updated_at_ms > pair.projection_updated_at_ms))
 						{
 							memcpy(pair.projection, matrix.projection, sizeof(pair.projection));
 							pair.has_projection = true;
 							pair.projection_transposed = matrix.projection_transposed;
 							pair.projection_buffer = buffer.first;
 							pair.projection_offset = matrix.projection_offset;
+							pair.projection_updated_at_ms = matrix.projection_updated_at_ms;
 						}
-						if (pair.has_view && pair.has_projection)
-							break;
 					}
 
 					if (pair.has_view && pair.has_projection)
