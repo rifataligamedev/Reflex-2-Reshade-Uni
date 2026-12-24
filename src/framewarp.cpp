@@ -8499,8 +8499,6 @@ static void on_destroy_camera_device(reshade::api::device *device)
 		g_capture_hudless_queue.store(0, std::memory_order_release);
 		g_capture_hudless_source.store(0, std::memory_order_release);
 		g_capture_hudless_at_ms.store(0, std::memory_order_release);
-		g_capture_hudless_list.store(0, std::memory_order_release);
-		g_capture_hudless_queue.store(0, std::memory_order_release);
 		g_capture_depth.Reset();
 		g_capture_output.Reset();
 		if (g_capture_matrix_buffer != nullptr)
