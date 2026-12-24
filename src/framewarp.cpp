@@ -7977,10 +7977,20 @@ struct CameraTargetMatrixPair
 	uint64_t view_input_sample_us = 0;
 	bool view_input_snapshot_stable = false;
 };
+struct CameraMouseAxisCalibration
+{
+	double samples[15] = {};
+	uint32_t count = 0;
+	uint32_t next = 0;
+	double radians_per_count = 0.0;
+	uint32_t trust = 0;
+	bool known = false;
+};
 struct CameraMouseCalibration
 {
 	bool has_previous = false;
 	float previous_view[16] = {};
+	float previous_projection[16] = {};
 	uint64_t previous_view_updated_at_ms = 0;
 	uint64_t previous_input_sample_us = 0;
 	bool previous_input_snapshot_stable = false;
@@ -7989,6 +7999,12 @@ struct CameraMouseCalibration
 	uint64_t previous_game_took = 0;
 	uint64_t previous_arrived_count = 0;
 	uint64_t samples = 0;
+	uint64_t mouse_x_samples = 0;
+	uint64_t mouse_y_samples = 0;
+	uint32_t still_mouse_streak = 0;
+	bool camera_still_during_mouse = false;
+	CameraMouseAxisCalibration mouse_x_rotation[3] = {};
+	CameraMouseAxisCalibration mouse_y_rotation[3] = {};
 	double total_angle = 0.0;
 	double total_rotation_x = 0.0, total_rotation_y = 0.0, total_rotation_z = 0.0;
 	double total_mouse_x = 0.0, total_mouse_y = 0.0;
@@ -8099,6 +8115,59 @@ static bool camera_rotation_delta(const float *previous, const float *current, d
 	rotation[1] = (relative[0][2] - relative[2][0]) * scale;
 	rotation[2] = (relative[1][0] - relative[0][1]) * scale;
 	return std::isfinite(rotation[0]) && std::isfinite(rotation[1]) && std::isfinite(rotation[2]);
+}
+
+// Robust, independent per-mouse-axis calibration. The three outputs stay in
+// matrix space: no yaw/pitch or handedness convention is assumed here.
+static void update_camera_mouse_axis(CameraMouseAxisCalibration &axis, int64_t counts, double rotation)
+{
+	if (counts == 0)
+	{
+		if (std::fabs(rotation) > 0.0104719755)
+			axis.trust = axis.trust > 3 ? axis.trust - 3 : 0;
+		return;
+	}
+
+	const double count_magnitude = std::fabs(static_cast<double>(counts));
+	if (axis.known)
+	{
+		const double predicted = axis.radians_per_count * static_cast<double>(counts);
+		const double tolerance = std::max(0.0005,
+			1.5 * std::fabs(axis.radians_per_count) + 0.15 * std::fabs(predicted));
+		if (std::fabs(rotation - predicted) <= tolerance)
+			axis.trust = std::min<uint32_t>(12, axis.trust + 1);
+		else
+			axis.trust = axis.trust > 3 ? axis.trust - 3 : 0;
+	}
+
+	if (count_magnitude < 6.0 || count_magnitude > 4000.0 ||
+		std::fabs(rotation) < 0.0008726646)
+		return;
+
+	const double sample = rotation / static_cast<double>(counts);
+	if (!std::isfinite(sample) || std::fabs(sample) < 8.726646e-6 ||
+		std::fabs(sample) > 0.08726646)
+		return;
+
+	axis.samples[axis.next] = sample;
+	axis.next = (axis.next + 1) % 15;
+	axis.count = std::min<uint32_t>(15, axis.count + 1);
+	if (axis.count < 6)
+		return;
+
+	double sorted[15] = {};
+	memcpy(sorted, axis.samples, sizeof(double) * axis.count);
+	std::sort(sorted, sorted + axis.count);
+	const double median = sorted[axis.count / 2];
+	uint32_t agree = 0;
+	for (uint32_t i = 0; i < axis.count; ++i)
+		if (std::fabs(sorted[i] - median) <= 0.18 * std::fabs(median))
+			++agree;
+	if (std::fabs(median) > 1.745329e-5 && agree * 10 >= axis.count * 6)
+	{
+		axis.radians_per_count = median;
+		axis.known = true;
+	}
 }
 
 static bool camera_view_matrix_shape(const float *m, bool transposed)
@@ -8500,7 +8569,7 @@ namespace ngx_capture
 							pair.view_updated_at_ms - calibration.previous_view_updated_at_ms <= 250 &&
 							pair.view_input_sample_us > calibration.previous_input_sample_us &&
 							pair.view_input_sample_us - calibration.previous_input_sample_us >= 1000 &&
-							pair.view_input_sample_us - calibration.previous_input_sample_us <= 250000 &&
+							pair.view_input_sample_us - calibration.previous_input_sample_us <= 100000 &&
 							pair.view_game_took == pair.view_arrived_count &&
 							calibration.previous_game_took == calibration.previous_arrived_count &&
 							pair.view_game_took > calibration.previous_game_took)
@@ -8509,34 +8578,88 @@ namespace ngx_capture
 							const int64_t mouse_dy = pair.view_mouse_y - calibration.previous_mouse_y;
 							double angle = 0.0;
 							double rotation[3] = {};
-							if ((mouse_dx != 0 || mouse_dy != 0) &&
-								camera_rotation_delta(calibration.previous_view, pair.view, angle, rotation) &&
-								angle >= 0.0001 && angle <= 0.5)
+							const bool rotation_valid = camera_rotation_delta(calibration.previous_view, pair.view, angle, rotation);
+							const auto focal_stable = [](float previous, float current) {
+								const double scale = std::max(std::fabs(static_cast<double>(previous)),
+									std::fabs(static_cast<double>(current)));
+								return std::isfinite(previous) && std::isfinite(current) && scale > 1.0e-4 &&
+									std::fabs(static_cast<double>(current) - previous) <= scale * 0.001;
+							};
+							const bool projection_stable =
+								focal_stable(calibration.previous_projection[0], pair.projection[0]) &&
+								focal_stable(calibration.previous_projection[5], pair.projection[5]);
+							if (rotation_valid && projection_stable)
 							{
-								++calibration.samples;
-								calibration.total_angle += angle;
-								calibration.total_rotation_x += rotation[0];
-								calibration.total_rotation_y += rotation[1];
-								calibration.total_rotation_z += rotation[2];
-								calibration.total_mouse_x += static_cast<double>(mouse_dx);
-								calibration.total_mouse_y += static_cast<double>(mouse_dy);
-								calibration.total_abs_mouse_x += static_cast<uint64_t>(std::llabs(mouse_dx));
-								calibration.total_abs_mouse_y += static_cast<uint64_t>(std::llabs(mouse_dy));
-								if (calibration.samples == 20 || calibration.samples == 100)
+								const double abs_dx = std::fabs(static_cast<double>(mouse_dx));
+								const double abs_dy = std::fabs(static_cast<double>(mouse_dy));
+								if ((abs_dx >= 12.0 || abs_dy >= 12.0) && angle < 0.0006981317)
 								{
-									char message[320] = {};
-									snprintf(message, sizeof(message),
-										"Frame Warp: calibration %llu samples; matrix-space signed rotation XYZ %.5f/%.5f/%.5f rad, signed mouse XY %.0f/%.0f, absolute XY %llu/%llu. Matrix convention and sensitivity unverified; target unchanged",
-										static_cast<unsigned long long>(calibration.samples),
-										calibration.total_rotation_x, calibration.total_rotation_y, calibration.total_rotation_z,
-									calibration.total_mouse_x, calibration.total_mouse_y,
-									static_cast<unsigned long long>(calibration.total_abs_mouse_x),
-										static_cast<unsigned long long>(calibration.total_abs_mouse_y));
-									messages.emplace_back(message);
+									if (++calibration.still_mouse_streak >= 3 && !calibration.camera_still_during_mouse)
+									{
+										calibration.camera_still_during_mouse = true;
+										messages.emplace_back("Frame Warp: camera calibration paused; mouse moved while the camera stayed still (likely menu or input capture)");
+									}
+								}
+								else if (angle >= 0.0006981317)
+								{
+									calibration.still_mouse_streak = 0;
+									calibration.camera_still_during_mouse = false;
+								}
+
+								if ((mouse_dx != 0 || mouse_dy != 0) && angle >= 0.0001 && angle <= 0.5)
+								{
+									++calibration.samples;
+									calibration.total_angle += angle;
+									calibration.total_rotation_x += rotation[0];
+									calibration.total_rotation_y += rotation[1];
+									calibration.total_rotation_z += rotation[2];
+									calibration.total_mouse_x += static_cast<double>(mouse_dx);
+									calibration.total_mouse_y += static_cast<double>(mouse_dy);
+									calibration.total_abs_mouse_x += static_cast<uint64_t>(std::llabs(mouse_dx));
+									calibration.total_abs_mouse_y += static_cast<uint64_t>(std::llabs(mouse_dy));
+
+									// Learn each mouse axis separately. Diagonal/mixed samples are
+									// retained in totals but not used to infer independent sensitivity.
+									if (abs_dx >= 6.0 && abs_dy <= std::max(2.0, abs_dx * 0.15))
+									{
+										for (int axis = 0; axis < 3; ++axis)
+											update_camera_mouse_axis(calibration.mouse_x_rotation[axis], mouse_dx, rotation[axis]);
+										++calibration.mouse_x_samples;
+									}
+									else if (abs_dy >= 6.0 && abs_dx <= std::max(2.0, abs_dy * 0.15))
+									{
+										for (int axis = 0; axis < 3; ++axis)
+											update_camera_mouse_axis(calibration.mouse_y_rotation[axis], mouse_dy, rotation[axis]);
+										++calibration.mouse_y_samples;
+									}
+
+									if (calibration.samples == 20 || calibration.samples == 100)
+									{
+										char message[512] = {};
+										snprintf(message, sizeof(message),
+											"Frame Warp: calibration %llu samples; mouse X->matrix XYZ %.7f/%.7f/%.7f rad/count (trust %u/%u/%u); mouse Y->XYZ %.7f/%.7f/%.7f (trust %u/%u/%u); isolated samples %llu/%llu. Matrix convention unverified; target unchanged",
+											static_cast<unsigned long long>(calibration.samples),
+											calibration.mouse_x_rotation[0].radians_per_count,
+											calibration.mouse_x_rotation[1].radians_per_count,
+											calibration.mouse_x_rotation[2].radians_per_count,
+											calibration.mouse_x_rotation[0].trust,
+											calibration.mouse_x_rotation[1].trust,
+											calibration.mouse_x_rotation[2].trust,
+											calibration.mouse_y_rotation[0].radians_per_count,
+											calibration.mouse_y_rotation[1].radians_per_count,
+											calibration.mouse_y_rotation[2].radians_per_count,
+											calibration.mouse_y_rotation[0].trust,
+											calibration.mouse_y_rotation[1].trust,
+											calibration.mouse_y_rotation[2].trust,
+											static_cast<unsigned long long>(calibration.mouse_x_samples),
+											static_cast<unsigned long long>(calibration.mouse_y_samples));
+										messages.emplace_back(message);
+									}
 								}
 							}
 						}
 						memcpy(calibration.previous_view, pair.view, sizeof(calibration.previous_view));
+						memcpy(calibration.previous_projection, pair.projection, sizeof(calibration.previous_projection));
 						calibration.previous_view_updated_at_ms = pair.view_updated_at_ms;
 						calibration.previous_input_sample_us = pair.view_input_sample_us;
 						calibration.previous_input_snapshot_stable = pair.view_input_snapshot_stable;
