@@ -350,25 +350,31 @@ namespace ngx_capture
 			const reshade::api::descriptor_table_copy &copy = copies[i];
 			if (copy.dest_table.handle == 0 || copy.count == 0)
 				continue;
-			const auto source = descriptor_table_constant_buffers_.find(ResourceKey{ device, copy.source_table.handle });
-			auto &destination = descriptor_table_constant_buffers_[ResourceKey{ device, copy.dest_table.handle }];
+
 			const uint32_t descriptor_count = copy.count > 256 ? 256 : copy.count;
+			std::vector<uint64_t> source_values(descriptor_count, 0);
+			const auto source = descriptor_table_constant_buffers_.find(ResourceKey{ device, copy.source_table.handle });
 			for (uint32_t n = 0; n < descriptor_count; ++n)
 			{
 				const uint64_t source_slot = (static_cast<uint64_t>(copy.source_binding) << 32) |
 					static_cast<uint64_t>(copy.source_array_offset + n);
-				const uint64_t destination_slot = (static_cast<uint64_t>(copy.dest_binding) << 32) |
-					static_cast<uint64_t>(copy.dest_array_offset + n);
 				if (source != descriptor_table_constant_buffers_.end())
 				{
 					const auto value = source->second.find(source_slot);
 					if (value != source->second.end())
-					{
-						destination[destination_slot] = value->second;
-						continue;
-					}
+						source_values[n] = value->second;
 				}
-				destination.erase(destination_slot);
+			}
+
+			auto &destination = descriptor_table_constant_buffers_[ResourceKey{ device, copy.dest_table.handle }];
+			for (uint32_t n = 0; n < descriptor_count; ++n)
+			{
+				const uint64_t destination_slot = (static_cast<uint64_t>(copy.dest_binding) << 32) |
+					static_cast<uint64_t>(copy.dest_array_offset + n);
+				if (source_values[n] != 0)
+					destination[destination_slot] = source_values[n];
+				else
+					destination.erase(destination_slot);
 			}
 			if (destination.empty())
 				descriptor_table_constant_buffers_.erase(ResourceKey{ device, copy.dest_table.handle });
@@ -377,7 +383,8 @@ namespace ngx_capture
 
 	void ResourceTracker::BindDescriptorTables(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
 	                                           reshade::api::pipeline_layout layout, uint32_t first, uint32_t count,
-	                                           const reshade::api::descriptor_table *tables)
+	                                           const reshade::api::descriptor_table *tables,
+	                                           uint32_t, const uint32_t *)
 	{
 		if (cmd == nullptr || tables == nullptr || count == 0 ||
 			(static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::shader_stage::all_graphics)) == 0)
@@ -833,9 +840,11 @@ namespace ngx_capture
 
 	void OnBindDescriptorTables(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
 	                            reshade::api::pipeline_layout layout, uint32_t first, uint32_t count,
-	                            const reshade::api::descriptor_table *tables)
+	                            const reshade::api::descriptor_table *tables,
+	                            uint32_t dynamic_offset_count, const uint32_t *dynamic_offsets)
 	{
-		GetResourceTracker().BindDescriptorTables(cmd, stages, layout, first, count, tables);
+		GetResourceTracker().BindDescriptorTables(cmd, stages, layout, first, count, tables,
+		                                          dynamic_offset_count, dynamic_offsets);
 	}
 
 	void OnBarrier(reshade::api::command_list *cmd, uint32_t count,
