@@ -8689,10 +8689,12 @@ static bool copy_capture_texture(ID3D12GraphicsCommandList *list, ID3D12Resource
 // One off-screen identity-warp probe verifies that the generic captured D3D12
 // colour/depth resources can actually be passed to NGX. It is deliberately
 // never presented: camera meaning and motion/input data are still unverified.
-static void capture_ngx_identity_probe(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	ID3D12Resource *colour, ID3D12Resource *depth, uint32_t width, uint32_t height)
+static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	ID3D12Resource *colour, ID3D12Resource *depth, uint32_t width, uint32_t height,
+	const CameraTargetMatrixPair &camera)
 {
-	if (g_capture_ngx_probe_done || device == nullptr || list == nullptr || colour == nullptr || depth == nullptr)
+	if (g_capture_ngx_probe_done || device == nullptr || list == nullptr || colour == nullptr || depth == nullptr ||
+		!camera.has_view || !camera.has_projection)
 		return;
 	g_capture_ngx_probe_done = true;
 
@@ -8730,9 +8732,6 @@ static void capture_ngx_identity_probe(ID3D12Device *device, ID3D12GraphicsComma
 			return;
 		}
 
-		static const float identity[16] = {
-			1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1
-		};
 		D3D12_RESOURCE_BARRIER to_output = transition(g_capture_output.Get(), REST,
 			D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 		list->ResourceBarrier(1, &to_output);
@@ -8745,10 +8744,13 @@ static void capture_ngx_identity_probe(ID3D12Device *device, ID3D12GraphicsComma
 		probe.height = height;
 		probe.depthWidth = static_cast<uint32_t>(depth_desc.Width);
 		probe.depthHeight = depth_desc.Height;
-		probe.renderedWorldToView = identity;
-		probe.renderedViewToClip = identity;
-		probe.targetWorldToView = identity;
-		probe.targetViewToClip = identity;
+		// Use the camera matrices paired with this exact scene target. Until
+		// mouse-to-angle calibration is trustworthy, target equals rendered:
+		// never invent a rotation scale or extrapolate from raw counts alone.
+		probe.renderedWorldToView = camera.view;
+		probe.renderedViewToClip = camera.projection;
+		probe.targetWorldToView = camera.view;
+		probe.targetViewToClip = camera.projection;
 		const bool evaluated = g_warp.evaluate(list, probe);
 
 		D3D12_RESOURCE_BARRIER from_output = transition(g_capture_output.Get(),
@@ -8768,6 +8770,7 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		return;
 
 	SceneTargetPairCandidate pair = {};
+	CameraTargetMatrixPair camera = {};
 	const uint64_t now = GetTickCount64();
 	{
 		std::lock_guard<std::mutex> lock(g_camera_matrix_lock);
@@ -8781,8 +8784,19 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 			if (pair.observed_at_ms < candidate.observed_at_ms)
 				pair = candidate;
 		}
+		// The render-target handle is the join key used when the matrix pair
+		// was attributed to this colour target. Do not combine matrices from a
+		// different draw/target merely because their shapes look plausible.
+		const CameraBufferKey camera_key{ device, pair.colour_handle };
+		const auto found = g_camera_target_matrix_pairs.find(camera_key);
+		if (found != g_camera_target_matrix_pairs.end())
+			camera = found->second;
 	}
-	if (!pair.native_resources_valid || !pair.colour_resource || !pair.depth_resource)
+	if (!pair.native_resources_valid || !pair.colour_resource || !pair.depth_resource ||
+		!camera.has_view || !camera.has_projection ||
+		camera.view_buffer != pair.view_buffer || camera.projection_buffer != pair.projection_buffer ||
+		now < camera.view_updated_at_ms || now - camera.view_updated_at_ms > 250 ||
+		now < camera.projection_updated_at_ms || now - camera.projection_updated_at_ms > 10000)
 		return;
 
 	D3D12_RESOURCE_STATES colour_state, depth_state;
@@ -8882,8 +8896,8 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		g_capture_failed = true;
 		return;
 	}
-	capture_ngx_identity_probe(native_device, g_capture_list.Get(), g_capture_colour.Get(),
-		g_capture_depth.Get(), pair.width, pair.height);
+	capture_ngx_camera_probe(native_device, g_capture_list.Get(), g_capture_colour.Get(),
+		g_capture_depth.Get(), pair.width, pair.height, camera);
 	if (FAILED(g_capture_list->Close()))
 	{
 		g_capture_failed = true;
