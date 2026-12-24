@@ -8378,6 +8378,103 @@ namespace ngx_capture
 					messages.emplace_back(message);
 				}
 			}
+
+
+			// Require a same-size, single-sample colour/depth pair that shares
+			// the view constant buffer used by the colour candidate.
+			for (const TargetBufferObservation &colour : observations)
+			{
+				if (colour.depth_stencil || colour.resource_type != static_cast<uint32_t>(reshade::api::resource_type::texture_2d) ||
+					colour.width == 0 || colour.height == 0 || colour.depth_or_layers != 1 ||
+					colour.mip_levels != 1 || colour.samples != 1 || colour.view_format == 0)
+					continue;
+
+				const CameraBufferKey colour_key{ device, colour.target_handle };
+				const auto camera = g_camera_target_matrix_pairs.find(colour_key);
+				if (camera == g_camera_target_matrix_pairs.end() ||
+					now < camera->second.observed_at_ms || now - camera->second.observed_at_ms > 250)
+					continue;
+
+				const CameraTargetMatrixPair &matrix_pair = camera->second;
+				const TargetBufferObservation *best_depth = nullptr;
+				uint64_t best_score = 0;
+				for (const TargetBufferObservation &depth : observations)
+				{
+					if (!depth.depth_stencil || depth.target_handle == colour.target_handle ||
+						depth.resource_type != static_cast<uint32_t>(reshade::api::resource_type::texture_2d) ||
+						depth.width != colour.width || depth.height != colour.height ||
+						depth.depth_or_layers != 1 || depth.mip_levels != 1 ||
+						depth.samples != 1 || depth.view_format == 0)
+						continue;
+
+					bool shares_view = false;
+					bool shares_projection = false;
+					for (const auto &buffer : depth.buffers)
+					{
+						shares_view = shares_view || buffer.first == matrix_pair.view_buffer;
+						shares_projection = shares_projection ||
+							(matrix_pair.has_projection && buffer.first == matrix_pair.projection_buffer);
+					}
+					if (!shares_view)
+						continue;
+
+					const uint64_t score = (shares_projection ? (1ull << 48) : 0) +
+						(static_cast<uint64_t>(depth.draw_calls) << 24) + colour.draw_calls;
+					if (best_depth == nullptr || score > best_score)
+					{
+						best_depth = &depth;
+						best_score = score;
+					}
+				}
+
+				if (best_depth == nullptr)
+				{
+					g_scene_target_pairs.erase(colour_key);
+					continue;
+				}
+
+				SceneTargetPairCandidate scene_pair;
+				scene_pair.colour_handle = colour.target_handle;
+				scene_pair.depth_handle = best_depth->target_handle;
+				scene_pair.width = colour.width;
+				scene_pair.height = colour.height;
+				scene_pair.colour_resource_format = colour.resource_format;
+				scene_pair.colour_view_format = colour.view_format;
+				scene_pair.depth_resource_format = best_depth->resource_format;
+				scene_pair.depth_view_format = best_depth->view_format;
+				scene_pair.colour_access = colour.queue_state;
+				scene_pair.depth_access = best_depth->queue_state;
+				scene_pair.view_buffer = matrix_pair.view_buffer;
+				scene_pair.projection_buffer = matrix_pair.projection_buffer;
+				scene_pair.observed_at_ms = now;
+				if (g_scene_target_pairs.size() >= 256 &&
+					g_scene_target_pairs.find(colour_key) == g_scene_target_pairs.end())
+					g_scene_target_pairs.erase(g_scene_target_pairs.begin());
+				g_scene_target_pairs[colour_key] = scene_pair;
+
+				uint64_t signature = reinterpret_cast<uint64_t>(device);
+				signature ^= scene_pair.colour_handle + 0x9e3779b97f4a7c15ull + (signature << 6) + (signature >> 2);
+				signature ^= scene_pair.depth_handle + 0x9e3779b97f4a7c15ull + (signature << 6) + (signature >> 2);
+				signature ^= scene_pair.view_buffer + 0x9e3779b97f4a7c15ull + (signature << 6) + (signature >> 2);
+				signature ^= signature >> 30; signature *= 0xbf58476d1ce4e5b9ull;
+				signature ^= signature >> 27; signature *= 0x94d049bb133111ebull;
+				signature ^= signature >> 31;
+				if (g_scene_pair_correlations.size() >= 512)
+					g_scene_pair_correlations.clear();
+				if (g_scene_pair_correlations.insert(signature).second)
+				{
+					char message[384] = {};
+					snprintf(message, sizeof(message),
+						"Frame Warp: matched colour/depth candidates 0x%llX + 0x%llX (%ux%u; colour view %u, depth view %u; shared view CB 0x%llX); scene suitability remains unverified",
+						static_cast<unsigned long long>(scene_pair.colour_handle),
+						static_cast<unsigned long long>(scene_pair.depth_handle),
+						scene_pair.width, scene_pair.height,
+						scene_pair.colour_view_format, scene_pair.depth_view_format,
+						static_cast<unsigned long long>(scene_pair.view_buffer));
+					messages.emplace_back(message);
+				}
+			}
+
 		}
 
 		for (const std::string &message : messages)
