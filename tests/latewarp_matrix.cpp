@@ -1,6 +1,7 @@
 #include "latewarp.h"
 #include "hud_capture_pattern.h"
 #include "camera_prediction.h"
+#include "d3d12_capture_validation.h"
 #include <cassert>
 #include <cmath>
 #include <cstdarg>
@@ -92,6 +93,39 @@ static void assert_image_projection_consistency(const float *target_view, const 
 	}
 }
 
+static void test_d3d12_capture_validation()
+{
+	D3D12_RESOURCE_DESC source = {};
+	source.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	source.Width = 1920;
+	source.Height = 1080;
+	source.DepthOrArraySize = 1;
+	source.MipLevels = 1;
+	source.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+	source.SampleDesc.Count = 1;
+	D3D12_RESOURCE_DESC destination = source;
+	destination.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	assert(framewarp_capture::copy_desc_compatible(source, destination));
+	assert(framewarp_capture::copy_desc_compatible(destination, destination));
+
+	destination.Width++;
+	assert(!framewarp_capture::copy_desc_compatible(source, destination));
+	destination = source;
+	destination.SampleDesc.Count = 4;
+	assert(!framewarp_capture::copy_desc_compatible(source, destination));
+	destination = source;
+	destination.DepthOrArraySize = 2;
+	assert(!framewarp_capture::copy_desc_compatible(source, destination));
+	destination = source;
+	destination.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+	assert(!framewarp_capture::copy_desc_compatible(source, destination));
+
+	source.Format = DXGI_FORMAT_D32_FLOAT;
+	destination = source;
+	destination.Format = DXGI_FORMAT_R32_FLOAT;
+	assert(framewarp_capture::copy_desc_compatible(source, destination));
+}
+
 static void test_camera_prediction_rotation()
 {
 	float view[16] = {};
@@ -156,6 +190,8 @@ static void test_hud_capture_pattern()
 
 int main()
 {
+	test_d3d12_capture_validation();
+
 	float identity_matrix[16] = {};
 	identity(identity_matrix);
 
