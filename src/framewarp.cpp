@@ -8546,6 +8546,10 @@ static void on_destroy_camera_device(reshade::api::device *device)
 		g_capture_dump_done = false;
 		g_capture_dump_include_output = false;
 		g_capture_dump_scene_fallback = false;
+		{
+			std::lock_guard<std::mutex> hud_lock(g_capture_hud_lock);
+			g_capture_target_queues.clear();
+		}
 		g_capture_hudless_valid.store(false, std::memory_order_release);
 		g_capture_hudless_claimed.store(false, std::memory_order_release);
 		g_capture_hudless_list.store(0, std::memory_order_release);
@@ -9877,6 +9881,10 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		g_capture_dump_done = false;
 		g_capture_dump_include_output = false;
 		g_capture_dump_scene_fallback = false;
+		{
+			std::lock_guard<std::mutex> hud_lock(g_capture_hud_lock);
+			g_capture_target_queues.clear();
+		}
 		g_capture_hudless_valid.store(false, std::memory_order_release);
 		g_capture_hudless_source.store(0, std::memory_order_release);
 		g_capture_hudless_at_ms.store(0, std::memory_order_release);
