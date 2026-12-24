@@ -9765,7 +9765,18 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 
 	if (g_capture_device.Get() != native_device)
 	{
+		if (g_capture_fence != nullptr && g_capture_fence->GetCompletedValue() < g_capture_sent)
+		{
+			capture_trace("REJECT", "previous-capture-device-still-in-flight");
+			return; // Keep the old device resources alive until its queue finishes.
+		}
 		g_capture_colour.Reset();
+		g_capture_dump_colour.buffer.Reset();
+		g_capture_dump_depth.buffer.Reset();
+		g_capture_dump_output.buffer.Reset();
+		g_capture_dump_pending = false;
+		g_capture_dump_done = false;
+		g_capture_dump_include_output = false;
 		g_capture_hudless_valid.store(false, std::memory_order_release);
 		g_capture_hudless_source.store(0, std::memory_order_release);
 		g_capture_hudless_at_ms.store(0, std::memory_order_release);
