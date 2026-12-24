@@ -10,7 +10,7 @@ When the opt-in discovery marker is present, the add-on:
 2. Retains native D3D12 resources and rejects stale, mismatched or unknown resource states.
 3. Watches draw calls for a scene overwrite followed by a depth-disabled alpha HUD draw.
 4. Copies the scene colour immediately before that HUD draw, on the game's command list.
-5. Associates that copy with its queue using ReShade's post-submission `finish_execute_command_list` event, rather than the pre-submission notification.
+5. Records the queue identity from ReShade's pre-submission `execute_command_list` event; the present callback consumes that association after the game's frame commands have been submitted.
 5. At present, copies the matched depth resource on a dedicated direct command list and evaluates NGX with the captured colour, depth and paired camera matrices.
 6. Uses a GPU fence to avoid reusing the capture slot while work is still in flight. It does not CPU-wait for the GPU.
 7. Serializes access to shared capture resources, but draw/present callbacks use a non-blocking lock: if another capture operation owns the resources, that frame is skipped instead of stalling the game thread.
