@@ -9890,7 +9890,6 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 	ID3D12Resource *depth_source = pair.depth_resource.Get();
 	const D3D12_RESOURCE_DESC colour_desc = colour_source->GetDesc();
 	const D3D12_RESOURCE_DESC depth_desc = depth_source->GetDesc();
-	const D3D12_RESOURCE_DESC captured_colour_desc = g_capture_colour != nullptr ? g_capture_colour->GetDesc() : D3D12_RESOURCE_DESC{};
 	if (colour_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
 		depth_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
 		colour_desc.SampleDesc.Count != 1 || depth_desc.SampleDesc.Count != 1 ||
