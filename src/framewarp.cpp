@@ -9489,7 +9489,7 @@ static void flush_capture_dump()
 // Repeated off-screen NGX evaluations consume each accepted pre-HUD capture.
 // Rendered and target cameras remain identical until a trustworthy target camera
 // is available; the output is still never presented.
-static void capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+static bool capture_ngx_camera_probe(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	ID3D12Resource *colour, ID3D12Resource *depth, uint32_t width, uint32_t height,
 	const CameraTargetMatrixPair &camera, const float *target_view, bool depth_inverted)
 {
