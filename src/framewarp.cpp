@@ -8061,6 +8061,7 @@ static ComPtr<ID3D12Resource> g_capture_depth;
 static std::atomic<uint64_t> g_capture_hudless_source{0};
 static std::atomic<uint64_t> g_capture_hudless_at_ms{0};
 static std::atomic<bool> g_capture_hudless_valid{false};
+static std::atomic<bool> g_capture_hudless_claimed{false};
 struct CaptureHudListState { uint64_t pipeline = 0, target = 0; bool in_render_pass = false; hud_capture_pattern::State pattern{}; };
 static std::mutex g_capture_hud_lock;
 static std::unordered_map<void *, CaptureHudListState> g_capture_hud_lists;
@@ -8491,6 +8492,7 @@ static void on_destroy_camera_device(reshade::api::device *device)
 	{
 		g_capture_colour.Reset();
 		g_capture_hudless_valid.store(false, std::memory_order_release);
+		g_capture_hudless_claimed.store(false, std::memory_order_release);
 		g_capture_hudless_source.store(0, std::memory_order_release);
 		g_capture_hudless_at_ms.store(0, std::memory_order_release);
 		g_capture_depth.Reset();
@@ -9179,7 +9181,13 @@ static bool capture_hudless_colour(reshade::api::command_list *list, uint64_t ta
 		g_capture_output.Reset();
 		g_capture_ngx_probe_done = false;
 	}
-	if (!copy_capture_texture(native_list, source, g_capture_colour.Get(), source_state)) return false;
+	bool expected_unclaimed = false;
+	if (!g_capture_hudless_claimed.compare_exchange_strong(expected_unclaimed, true, std::memory_order_acq_rel)) return false;
+	if (!copy_capture_texture(native_list, source, g_capture_colour.Get(), source_state))
+	{
+		g_capture_hudless_claimed.store(false, std::memory_order_release);
+		return false;
+	}
 	g_capture_hudless_source.store(target, std::memory_order_release);
 	g_capture_hudless_at_ms.store(now, std::memory_order_release);
 	g_capture_hudless_valid.store(true, std::memory_order_release);
@@ -9707,7 +9715,13 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 		}
 	}
 	if (g_capture_discovery && static_cast<HWND>(swapchain->get_hwnd()) == g_game_window.load())
+	{
 		capture_scene_pair(queue, swapchain->get_device());
+		// One candidate per game present: do not reuse this frame's copy
+		// or carry it into the next frame.
+		g_capture_hudless_valid.store(false, std::memory_order_release);
+		g_capture_hudless_claimed.store(false, std::memory_order_release);
+	}
 	rec_flush();
 	// When the game began to simulate the frame being presented (once a frame).
 	static uint32_t last = 0xFFFFFFFFu;
@@ -10286,6 +10300,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 		reshade::register_event<reshade::addon_event::draw_indexed>(capture_hud_draw_indexed);
 		reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(capture_hud_draw_indirect);
 		reshade::register_event<reshade::addon_event::reset_command_list>(capture_hud_reset);
+		reshade::register_event<reshade::addon_event::destroy_command_list>(capture_hud_reset);
 		// D3D12/Vulkan barrier events reveal when a scene-sized target becomes
 		// shader-readable after rendering. D3D11 does not expose this signal.
 		reshade::register_event<reshade::addon_event::barrier>(ngx_capture::OnBarrier);
