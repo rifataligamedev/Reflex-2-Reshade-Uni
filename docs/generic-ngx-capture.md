@@ -1,0 +1,60 @@
+# Experimental generic NGX capture
+
+This work is an experimental D3D12 capture path for NVIDIA NGX Latewarp (Feature 15). It is separate from the established Cyberpunk/Streamline path and is **not a supported gameplay feature yet**.
+
+## Current pipeline
+
+When the opt-in discovery marker is present, the add-on:
+
+1. Tracks scene colour/depth targets and camera constant-buffer candidates.
+2. Retains native D3D12 resources and rejects stale, mismatched or unknown resource states.
+3. Watches draw calls for a scene overwrite followed by a depth-disabled alpha HUD draw.
+4. Copies the scene colour immediately before that HUD draw, on the game's command list.
+5. At present, copies the matched depth resource on a dedicated direct command list and evaluates NGX with the captured colour, depth and paired camera matrices.
+6. Uses a GPU fence to avoid reusing the capture slot while work is still in flight. It does not CPU-wait for the GPU.
+
+The NGX output is currently an off-screen probe. **It is never presented to the game window.** An accepted NGX evaluation proves only that the runtime accepted the supplied resources and parameters; it does not prove the image is visually correct.
+
+## Opt-in files
+
+Place marker files beside the add-on DLL:
+
+- `framewarp-capture-discovery.on` — enables generic resource/draw discovery and the experimental capture path. Draw-level discovery can add overhead.
+- `framewarp-trace.on` — writes diagnostic rows to `framewarp-trace.csv`.
+- `framewarp-depth-inverted.on` — explicitly tells the probe to treat depth as inverted/reversed. Without it, normal depth is used.
+
+Depth orientation is **not automatically detected**. Do not enable the inverted marker merely because a game uses D3D12 or a particular depth format. Establish the correct mode from a known scene/game-specific evidence first.
+
+## Reading the trace
+
+The trace uses microsecond timestamps followed by event fields. Capture-related rows include:
+
+- `CAPTURE,REJECT,...` — why a candidate was rejected.
+- `CAPTURE,PREDICTION_ACCEPT,...` — a calibrated mouse-to-camera correction was accepted by the local validation gates.
+- `CAPTURE,DEPTH_MODE,...` — selected depth orientation.
+- `CAPTURE,GPU_CAPTURE_SUBMITTED,...` — the capture command list was executed and its queue fence was signalled.
+- `CAPTURE,NGX_EVALUATE,...` — the off-screen NGX evaluation result.
+
+A submitted capture is not necessarily a successful NGX evaluation. An NGX evaluation success is not proof of correct depth, camera semantics, HUD alignment, visual quality or presentation.
+
+## Current limitations
+
+- D3D12 only; the game queue must be a direct queue.
+- Colour/depth formats, dimensions, resource states and freshness are deliberately checked strictly. Unsupported or ambiguous candidates are skipped.
+- HUD detection currently recognises a limited alpha-blend pattern and requires a known depth-disabled pipeline state. Games with different HUD composition may not be detected.
+- The camera matrix pairing and mouse calibration are generic heuristics. They still need validation against real game captures.
+- Enhanced-barrier state tracking and broad multi-queue synchronization are not complete.
+- Depth inversion is a manual opt-in, not an inferred property.
+- Frame presentation remains disabled.
+
+## Validation plan
+
+Before enabling presentation, validate a real game capture in this order:
+
+1. Confirm the trace shows a fresh matched colour/depth pair and a pre-HUD copy on the same game queue.
+2. Confirm depth encoding, dimensions and normal/inverted orientation against known scene geometry.
+3. Verify view/projection matrix convention and camera-to-input calibration using recorded camera changes.
+4. Compare the off-screen NGX result against the original frame for alignment, disocclusion and HUD contamination.
+5. Only then design and test a safe presentation path, including command-list state restoration and swapchain timing.
+
+Do not interpret a green Windows CI build or an `NGX_EVALUATE` success row as in-game Reflex 2 support.
