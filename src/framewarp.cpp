@@ -7990,6 +7990,8 @@ struct CameraMouseCalibration
 	uint64_t previous_arrived_count = 0;
 	uint64_t samples = 0;
 	double total_angle = 0.0;
+	double total_rotation_x = 0.0, total_rotation_y = 0.0, total_rotation_z = 0.0;
+	double total_mouse_x = 0.0, total_mouse_y = 0.0;
 	uint64_t total_abs_mouse_x = 0;
 	uint64_t total_abs_mouse_y = 0;
 };
@@ -8041,7 +8043,7 @@ static std::unordered_set<uint64_t> g_scene_pair_correlations;
 
 // Estimate only the rotation magnitude between two normalized view matrices.
 // Reject non-orthonormal bases; matrix semantics and yaw/pitch axes remain unknown.
-static bool camera_rotation_delta(const float *previous, const float *current, double &angle)
+static bool camera_rotation_delta(const float *previous, const float *current, double &angle, double rotation[3])
 {
 	auto orthonormal = [](const float *m) {
 		for (int a = 0; a < 3; ++a)
@@ -8060,19 +8062,40 @@ static bool camera_rotation_delta(const float *previous, const float *current, d
 					return false;
 			}
 		}
-		return true;
+		const double determinant =
+			static_cast<double>(m[0]) * (static_cast<double>(m[5]) * m[10] - static_cast<double>(m[6]) * m[9]) -
+			static_cast<double>(m[1]) * (static_cast<double>(m[4]) * m[10] - static_cast<double>(m[6]) * m[8]) +
+			static_cast<double>(m[2]) * (static_cast<double>(m[4]) * m[9] - static_cast<double>(m[5]) * m[8]);
+		return std::isfinite(determinant) && determinant > 0.85 && determinant < 1.15;
 	};
 	if (!orthonormal(previous) || !orthonormal(current))
 		return false;
+
+	// Signed axis components are diagnostic only until matrix conventions are verified.
+	double relative[3][3] = {};
 	double trace = 0.0;
 	for (int a = 0; a < 3; ++a)
 		for (int b = 0; b < 3; ++b)
-			trace += static_cast<double>(previous[a * 4 + b]) * current[a * 4 + b];
+		{
+			for (int k = 0; k < 3; ++k)
+				relative[a][b] += static_cast<double>(previous[k * 4 + a]) * current[k * 4 + b];
+			if (a == b)
+				trace += relative[a][b];
+		}
 	const double cosine = (trace - 1.0) * 0.5;
 	if (!std::isfinite(cosine) || cosine < -1.001 || cosine > 1.001)
 		return false;
 	angle = std::acos(std::max(-1.0, std::min(1.0, cosine)));
-	return std::isfinite(angle);
+	if (!std::isfinite(angle))
+		return false;
+	const double sine = std::sin(angle);
+	if (std::fabs(sine) < 1.0e-8)
+		return false;
+	const double scale = angle / (2.0 * sine);
+	rotation[0] = (relative[2][1] - relative[1][2]) * scale;
+	rotation[1] = (relative[0][2] - relative[2][0]) * scale;
+	rotation[2] = (relative[1][0] - relative[0][1]) * scale;
+	return std::isfinite(rotation[0]) && std::isfinite(rotation[1]) && std::isfinite(rotation[2]);
 }
 
 static bool camera_view_matrix_shape(const float *m, bool transposed)
@@ -8478,22 +8501,29 @@ namespace ngx_capture
 							const int64_t mouse_dx = pair.view_mouse_x - calibration.previous_mouse_x;
 							const int64_t mouse_dy = pair.view_mouse_y - calibration.previous_mouse_y;
 							double angle = 0.0;
+							double rotation[3] = {};
 							if ((mouse_dx != 0 || mouse_dy != 0) &&
-								camera_rotation_delta(calibration.previous_view, pair.view, angle) &&
+								camera_rotation_delta(calibration.previous_view, pair.view, angle, rotation) &&
 								angle >= 0.0001 && angle <= 0.5)
 							{
 								++calibration.samples;
 								calibration.total_angle += angle;
+								calibration.total_rotation_x += rotation[0];
+								calibration.total_rotation_y += rotation[1];
+								calibration.total_rotation_z += rotation[2];
+								calibration.total_mouse_x += static_cast<double>(mouse_dx);
+								calibration.total_mouse_y += static_cast<double>(mouse_dy);
 								calibration.total_abs_mouse_x += static_cast<uint64_t>(std::llabs(mouse_dx));
 								calibration.total_abs_mouse_y += static_cast<uint64_t>(std::llabs(mouse_dy));
 								if (calibration.samples == 20 || calibration.samples == 100)
 								{
 									char message[320] = {};
 									snprintf(message, sizeof(message),
-										"Frame Warp: mouse/camera calibration observed %llu clean samples; accumulated camera rotation %.6f rad, absolute mouse counts X/Y %llu/%llu. Axis mapping and sensitivity remain unverified; target camera unchanged",
+										"Frame Warp: calibration %llu samples; matrix-space signed rotation XYZ %.5f/%.5f/%.5f rad, signed mouse XY %.0f/%.0f, absolute XY %llu/%llu. Matrix convention and sensitivity unverified; target unchanged",
 										static_cast<unsigned long long>(calibration.samples),
-										calibration.total_angle,
-										static_cast<unsigned long long>(calibration.total_abs_mouse_x),
+										calibration.total_rotation_x, calibration.total_rotation_y, calibration.total_rotation_z,
+									calibration.total_mouse_x, calibration.total_mouse_y,
+									static_cast<unsigned long long>(calibration.total_abs_mouse_x),
 										static_cast<unsigned long long>(calibration.total_abs_mouse_y));
 									messages.emplace_back(message);
 								}
