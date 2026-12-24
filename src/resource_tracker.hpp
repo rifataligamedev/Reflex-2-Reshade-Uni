@@ -18,6 +18,7 @@ namespace ngx_capture
 	struct ResourceInfo
 	{
 		uint64_t handle = 0;
+		uint32_t resource_type = 0;
 		uint32_t format = 0;
 		uint32_t render_target_view_format = 0;
 		uint32_t depth_stencil_view_format = 0;
@@ -66,7 +67,18 @@ namespace ngx_capture
 	{
 		uint64_t target_handle = 0;
 		bool depth_stencil = false;
+		uint32_t resource_type = 0;
+		uint32_t width = 0;
+		uint32_t height = 0;
+		uint32_t depth_or_layers = 0;
+		uint32_t mip_levels = 0;
+		uint32_t samples = 0;
+		uint32_t resource_format = 0;
+		uint32_t view_format = 0;
+		uint32_t usage = 0;
+		uint64_t draw_calls = 0;
 		bool queue_state_known = false;
+		// ReShade usage/access value: enhanced barriers do not expose layout here.
 		uint32_t queue_state = 0;
 		std::vector<std::pair<uint64_t, uint64_t>> buffers;
 	};
