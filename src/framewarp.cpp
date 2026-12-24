@@ -8250,13 +8250,15 @@ namespace ngx_capture
 
 					char message[384] = {};
 					snprintf(message, sizeof(message),
-						"Frame Warp: target 0x%llX (%s) uses matrix-looking constant buffer 0x%llX (%sview, %sprojection, %llu draws); camera meaning and frame timing remain unverified",
+						"Frame Warp: target 0x%llX (%s) uses matrix-looking constant buffer 0x%llX (%sview, %sprojection, %llu draws); submitted queue state %s (0x%X); camera meaning and frame timing remain unverified",
 						static_cast<unsigned long long>(observation.target_handle),
 						observation.depth_stencil ? "depth" : "colour",
 						static_cast<unsigned long long>(buffer.first),
 						matrix.has_view ? "" : "no ",
 						matrix.has_projection ? "" : "no ",
-						static_cast<unsigned long long>(buffer.second));
+						static_cast<unsigned long long>(buffer.second),
+						observation.queue_state_known ? "known" : "unknown",
+						observation.queue_state);
 					messages.emplace_back(message);
 				}
 			}
