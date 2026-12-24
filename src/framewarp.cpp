@@ -8005,6 +8005,12 @@ struct CameraMouseCalibration
 	bool camera_still_during_mouse = false;
 	CameraMouseAxisCalibration mouse_x_rotation[3] = {};
 	CameraMouseAxisCalibration mouse_y_rotation[3] = {};
+	uint64_t prediction_samples = 0;
+	uint64_t prediction_matches = 0;
+	double prediction_error_sum = 0.0;
+	double recent_prediction_errors[15] = {};
+	uint32_t recent_prediction_count = 0;
+	uint32_t recent_prediction_next = 0;
 	double total_angle = 0.0;
 	double total_rotation_x = 0.0, total_rotation_y = 0.0, total_rotation_z = 0.0;
 	double total_mouse_x = 0.0, total_mouse_y = 0.0;
@@ -8599,6 +8605,69 @@ namespace ngx_capture
 							{
 								const double abs_dx = std::fabs(static_cast<double>(mouse_dx));
 								const double abs_dy = std::fabs(static_cast<double>(mouse_dy));
+
+								// Validate only against coefficients learned from earlier samples.
+								// This prevents a sample from teaching and grading itself.
+								const bool use_mouse_x = abs_dx >= 6.0;
+								const bool use_mouse_y = abs_dy >= 6.0;
+								bool prediction_ready = use_mouse_x || use_mouse_y;
+								double predicted_rotation[3] = {};
+								for (int axis = 0; axis < 3 && prediction_ready; ++axis)
+								{
+									if (use_mouse_x)
+									{
+										const CameraMouseAxisCalibration &model = calibration.mouse_x_rotation[axis];
+										if (!model.known || model.trust < 3)
+											prediction_ready = false;
+										else
+											predicted_rotation[axis] += model.radians_per_count * static_cast<double>(mouse_dx);
+									}
+									if (use_mouse_y)
+									{
+										const CameraMouseAxisCalibration &model = calibration.mouse_y_rotation[axis];
+										if (!model.known || model.trust < 3)
+											prediction_ready = false;
+										else
+										predicted_rotation[axis] += model.radians_per_count * static_cast<double>(mouse_dy);
+									}
+								}
+								if (prediction_ready)
+								{
+									const double predicted_angle = std::sqrt(
+										predicted_rotation[0] * predicted_rotation[0] +
+										predicted_rotation[1] * predicted_rotation[1] +
+										predicted_rotation[2] * predicted_rotation[2]);
+									const double error_x = rotation[0] - predicted_rotation[0];
+									const double error_y = rotation[1] - predicted_rotation[1];
+									const double error_z = rotation[2] - predicted_rotation[2];
+									const double error = std::sqrt(error_x * error_x + error_y * error_y + error_z * error_z);
+									const double actual_angle = std::sqrt(
+										rotation[0] * rotation[0] + rotation[1] * rotation[1] + rotation[2] * rotation[2]);
+									if (std::isfinite(error) && std::isfinite(predicted_angle) &&
+										predicted_angle <= 0.5 && actual_angle <= 0.5)
+									{
+										const double tolerance = std::max(0.0015, actual_angle * 0.35);
+										++calibration.prediction_samples;
+										calibration.prediction_error_sum += error;
+										calibration.recent_prediction_errors[calibration.recent_prediction_next] = error;
+										calibration.recent_prediction_next = (calibration.recent_prediction_next + 1) % 15;
+										calibration.recent_prediction_count = std::min<uint32_t>(15, calibration.recent_prediction_count + 1);
+										if (error <= tolerance)
+											++calibration.prediction_matches;
+										if (calibration.prediction_samples == 12 || calibration.prediction_samples == 30)
+										{
+											char validation[256] = {};
+											snprintf(validation, sizeof(validation),
+												"Frame Warp: camera prediction validation %llu samples, %llu within tolerance, mean matrix-space error %.5f rad; target camera still unchanged",
+												static_cast<unsigned long long>(calibration.prediction_samples),
+												static_cast<unsigned long long>(calibration.prediction_matches),
+												calibration.prediction_error_sum / calibration.prediction_samples);
+											messages.emplace_back(validation);
+										}
+									}
+								}
+
+								if ((abs_dx >= 12.0 || abs_dy >= 12.0) && angle < 0.0006981317)
 								if ((abs_dx >= 12.0 || abs_dy >= 12.0) && angle < 0.0006981317)
 								{
 									if (++calibration.still_mouse_streak >= 3 && !calibration.camera_still_during_mouse)
