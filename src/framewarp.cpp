@@ -8799,6 +8799,16 @@ static void capture_scene_pair(reshade::api::command_queue *queue, reshade::api:
 		now < camera.projection_updated_at_ms || now - camera.projection_updated_at_ms > 10000)
 		return;
 
+	// The matrix snapshot and mouse hand-off must describe the same input
+	// boundary. If reports arrived or were consumed after that snapshot, the
+	// camera may no longer represent the input state for this captured frame.
+	// Defer rather than guessing a mouse-count-to-radian conversion.
+	const uint64_t input_took = g_game_took.load(std::memory_order_acquire);
+	const uint64_t input_arrived = g_arrived_count.load(std::memory_order_acquire);
+	if (camera.view_game_took != input_took || camera.view_arrived_count != input_arrived ||
+		camera.view_game_took != camera.view_arrived_count)
+		return;
+
 	D3D12_RESOURCE_STATES colour_state, depth_state;
 	if (!capture_native_state(pair.colour_access, colour_state) ||
 		!capture_native_state(pair.depth_access, depth_state))
