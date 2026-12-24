@@ -31,7 +31,7 @@ if /i "%~1"=="--ngx-compat" (
 )
 set "NGX=deps\Streamline\external\ngx-sdk"
 if /i "%~1"=="--matrix-test" (
-    cl /nologo /std:c++20 /O2 /EHsc /MD /W3 /permissive- /I "%NGX%\include" /I src tests\latewarp_matrix.cpp src\latewarp.cpp /Fo:build\ /Fe:build\latewarp_matrix_test.exe /link /NOLOGO "%NGX%\lib\Windows_x86_64\nvsdk_ngx_d.lib" d3d12.lib dxgi.lib dxguid.lib || exit /b 1
+    cl /nologo /std:c++20 /O2 /EHsc /MD /W3 /permissive- /I "%NGX%\include" /I src tests\latewarp_matrix.cpp src\latewarp.cpp /Fo:build\ /Fe:build\latewarp_matrix_test.exe /link /NOLOGO "%NGX%\lib\Windows_x86_64\nvsdk_ngx_d.lib" d3d12.lib dxgi.lib dxguid.lib user32.lib advapi32.lib || exit /b 1
     build\latewarp_matrix_test.exe || exit /b 1
     exit /b 0
 )
