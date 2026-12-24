@@ -7960,10 +7960,27 @@ struct CameraTargetMatrixPair
 	uint64_t projection_offset = 0;
 	uint64_t observed_at_ms = 0;
 };
+struct SceneTargetPairCandidate
+{
+	uint64_t colour_handle = 0;
+	uint64_t depth_handle = 0;
+	uint32_t width = 0;
+	uint32_t height = 0;
+	uint32_t colour_resource_format = 0;
+	uint32_t colour_view_format = 0;
+	uint32_t depth_resource_format = 0;
+	uint32_t depth_view_format = 0;
+	uint32_t colour_access = 0;
+	uint32_t depth_access = 0;
+	uint64_t view_buffer = 0;
+	uint64_t projection_buffer = 0;
+	uint64_t observed_at_ms = 0;
+};
 static std::unordered_map<CameraBufferKey, CameraMappedBuffer, CameraBufferKeyHash> g_camera_mapped_buffers;
 static std::unordered_map<CameraBufferKey, uint64_t, CameraBufferKeyHash> g_camera_buffer_scan_times;
 static std::unordered_map<CameraBufferKey, CameraMatrixCandidate, CameraBufferKeyHash> g_camera_matrix_candidates;
 static std::unordered_map<CameraBufferKey, CameraTargetMatrixPair, CameraBufferKeyHash> g_camera_target_matrix_pairs;
+static std::unordered_map<CameraBufferKey, SceneTargetPairCandidate, CameraBufferKeyHash> g_scene_target_pairs;
 static std::unordered_set<uint64_t> g_camera_target_correlations;
 static std::unordered_set<uint64_t> g_camera_pair_correlations;
 
@@ -8214,6 +8231,12 @@ static void on_destroy_camera_buffer(reshade::api::device *device, reshade::api:
 	g_camera_buffer_scan_times.erase(key);
 	g_camera_matrix_candidates.erase(key);
 	g_camera_target_matrix_pairs.erase(key);
+	g_scene_target_pairs.erase(key);
+	for (auto it = g_scene_target_pairs.begin(); it != g_scene_target_pairs.end();)
+		if (it->first.device == device && it->second.depth_handle == resource.handle)
+			it = g_scene_target_pairs.erase(it);
+		else
+			++it;
 }
 
 static void on_destroy_camera_device(reshade::api::device *device)
@@ -8229,6 +8252,8 @@ static void on_destroy_camera_device(reshade::api::device *device)
 		if (it->first.device == device) it = g_camera_matrix_candidates.erase(it); else ++it;
 	for (auto it = g_camera_target_matrix_pairs.begin(); it != g_camera_target_matrix_pairs.end();)
 		if (it->first.device == device) it = g_camera_target_matrix_pairs.erase(it); else ++it;
+	for (auto it = g_scene_target_pairs.begin(); it != g_scene_target_pairs.end();)
+		if (it->first.device == device) it = g_scene_target_pairs.erase(it); else ++it;
 }
 
 
