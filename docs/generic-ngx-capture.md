@@ -28,7 +28,7 @@ Place marker files beside the add-on DLL:
 - `framewarp-trace.on` — writes diagnostic rows to `framewarp-trace.csv`.
 - `framewarp-depth-inverted.on` — explicitly tells the probe to treat depth as inverted/reversed. Without it, normal depth is used.
 - `framewarp-capture-dump.on` — requests a one-shot asynchronous readback of the next accepted colour/depth capture and, if NGX accepts the evaluation, its off-screen output. The files are written beside the add-on after the GPU fence completes.
-- `framewarp-capture-scene-fallback.on` — if no valid pre-HUD copy exists, allows an opt-in copy from a fresh non-backbuffer scene target at present time. This may already contain HUD/UI; it is **not guaranteed HUD-less**. Enable `framewarp-capture-dump.on` as well to inspect the result. This fallback remains diagnostic-only and is never presented.
+- `framewarp-capture-scene-fallback.on` — if no valid pre-HUD copy exists, allows an opt-in copy from a fresh non-backbuffer scene target at present time, but only when that target was recently submitted on the same direct queue used for present. This may already contain HUD/UI; it is **not guaranteed HUD-less**. Enable `framewarp-capture-dump.on` as well to inspect the result. This fallback remains diagnostic-only and is never presented.
 
 The dump creates `framewarp-capture-colour.raw`, `framewarp-capture-depth.raw`, optional `framewarp-capture-output.raw`, and `framewarp-capture.txt` metadata. Rows are tightly packed; use the recorded dimensions, DXGI formats and row-byte values to interpret the raw files. It overwrites the previous dump. File writing happens on a later present and may cause a one-time hitch; remove the marker after the dump.
 
@@ -61,6 +61,7 @@ A submitted capture is not necessarily a successful NGX evaluation. An NGX evalu
 - The selected scene target must match the current swapchain backbuffer dimensions. Lower-resolution internal render targets are rejected rather than passed to NGX as if they were present-sized images.
 - HUD detection currently recognises a limited alpha-blend pattern and requires a known depth-disabled pipeline state. Games with different HUD composition may not be detected.
 - The scene-source fallback is disabled by default and cannot prove HUD separation. Treat its NGX output as contaminated until the dump confirms otherwise.
+- Same-queue submission matching is a safety filter, not full multi-queue fence tracking. If the game's scene target is produced asynchronously on another queue, the fallback is rejected unless the game also submits it on the present queue.
 - The camera matrix pairing and mouse calibration are generic heuristics. They still need validation against real game captures.
 - Enhanced-barrier state tracking and broad multi-queue synchronization are not complete.
 - Depth inversion is a manual opt-in, not an inferred property.
